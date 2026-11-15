@@ -84,6 +84,26 @@ class AcceptanceTest {
         assertEquals(200, test.statusCode());
         assertTrue(test.body().contains("\"ok\":false") && test.body().contains("superuser"), test.body());
 
+        // The collector shares the same guard: no snapshot from a superuser role.
+        var refused = send("GET", "/api/v1/instances/" + id + "/activity", alice, null);
+        assertEquals(422, refused.statusCode());
+        assertTrue(refused.body().contains("superuser"), refused.body());
+
+        // Phase 2: a pg_monitor role yields a real snapshot.
+        try (var conn = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
+             var st = conn.createStatement()) {
+            st.execute("create role mon login password 'mon-pass-123'");
+            st.execute("grant pg_monitor to mon");
+        }
+        String monBody = body.replace("\"name\":\"local\"", "\"name\":\"mon\"")
+            .replace("\"username\":\"" + pg.getUsername() + "\"", "\"username\":\"mon\"")
+            .replace("\"password\":\"" + pg.getPassword() + "\"", "\"password\":\"mon-pass-123\"");
+        String monId = field(send("POST", "/api/v1/instances", alice, monBody).body(), "id");
+        var snap = send("GET", "/api/v1/instances/" + monId + "/activity", alice, null);
+        assertEquals(200, snap.statusCode(), snap.body());
+        assertTrue(snap.body().contains("sessionsByState") && snap.body().contains("numbackends"), snap.body());
+        assertEquals(404, send("GET", "/api/v1/instances/" + monId + "/activity", bob, null).statusCode());
+
         // Bob must not see or touch Alice's instance.
         assertEquals(404, send("GET", "/api/v1/instances/" + id, bob, null).statusCode());
         assertEquals(404, send("POST", "/api/v1/instances/" + id + "/test-connection", bob, null).statusCode());

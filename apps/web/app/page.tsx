@@ -20,12 +20,31 @@ async function call<T>(path: string, init: RequestInit = {}, token?: string): Pr
   return (text ? JSON.parse(text) : undefined) as T;
 }
 
+type Row = Record<string, string | number | null>;
+type Activity = { collectedAt: string; statementsNote?: string } & Record<string, Row[] | string | undefined>;
+
+function Rows({ title, rows }: { title: string; rows?: Row[] | string }) {
+  if (typeof rows === 'string' || !rows) return null;
+  return (
+    <>
+      <h4>{title}</h4>
+      {rows.length === 0 ? <p>None right now.</p> : (
+        <table cellPadding={4}>
+          <thead><tr>{Object.keys(rows[0]).map((k) => <th key={k} align="left">{k}</th>)}</tr></thead>
+          <tbody>{rows.map((r, i) => <tr key={i}>{Object.values(r).map((v, j) => <td key={j}>{String(v ?? '')}</td>)}</tr>)}</tbody>
+        </table>
+      )}
+    </>
+  );
+}
+
 export default function Home() {
   // shortcut: token lives in memory only (safe from XSS theft, lost on reload); upgrade with refresh tokens in Phase 9.
   const [token, setToken] = useState<string>();
   const [orgs, setOrgs] = useState<Org[]>();
   const [instances, setInstances] = useState<Instance[]>([]);
   const [error, setError] = useState<string>();
+  const [activity, setActivity] = useState<{ name: string; data: Activity }>();
   const authForm = useRef<HTMLFormElement>(null);
 
   const guard = async (fn: () => Promise<void>) => {
@@ -64,6 +83,10 @@ export default function Home() {
     await load(token!);
   });
 
+  const snapshot = (i: Instance) => guard(async () => {
+    setActivity({ name: i.name, data: await call<Activity>(`/instances/${i.id}/activity`, {}, token) });
+  });
+
   return (
     <main>
       <h1>DBForensics</h1>
@@ -99,11 +122,22 @@ export default function Home() {
                     <td>{i.name}</td>
                     <td>{i.username}@{i.host}:{i.port}/{i.database} ({i.sslmode})</td>
                     <td>{i.lastTestAt ? `${i.lastTestOk ? 'OK' : 'FAILED'}: ${i.lastTestMessage}` : 'never'}</td>
-                    <td><button onClick={() => test(i.id)}>Test</button></td>
+                    <td><button onClick={() => test(i.id)}>Test</button> <button onClick={() => snapshot(i)}>Activity</button></td>
                   </tr>
                 ))}
               </tbody>
             </table>
+          )}
+          {activity && (
+            <section>
+              <h3>Activity: {activity.name} <small>({activity.data.collectedAt})</small></h3>
+              <Rows title="Sessions by state" rows={activity.data.sessionsByState} />
+              <Rows title="Open transactions" rows={activity.data.longTransactions} />
+              <Rows title="Blocked sessions" rows={activity.data.blocking} />
+              <Rows title="Database counters" rows={activity.data.database} />
+              <Rows title="Top statements by total time" rows={activity.data.topStatements} />
+              {activity.data.statementsNote && <p>{activity.data.statementsNote}</p>}
+            </section>
           )}
           <form onSubmit={submit('/instances', (f) => ({ ...f, port: Number(f.port) }))}>
             <h3>Register an instance</h3>

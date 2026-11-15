@@ -17,6 +17,7 @@ services:
   # A disposable PostgreSQL to register as a monitored target (host: target-db, user: dbf_monitor).
   target-db:
     image: postgres:18
+    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]
     environment:
       POSTGRES_PASSWORD: ${TARGET_DB_PASSWORD:?set in .env}
       MONITOR_PASSWORD: ${MONITOR_DB_PASSWORD:?set in .env}
