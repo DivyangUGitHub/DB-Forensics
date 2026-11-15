@@ -1,0 +1,20 @@
+# Secrets have no defaults on purpose: the app refuses to start without them.
+spring:
+  datasource:
+    url: ${DB_URL}
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
+    hikari:
+      maximum-pool-size: 10
+management:
+  endpoints.web.exposure.include: health
+  endpoint.health:
+    probes.enabled: true
+    show-details: never
+server:
+  error.include-message: never
+  error.include-stacktrace: never
+dbf:
+  jwt-secret: ${DBF_JWT_SECRET}
+  encryption-key: ${DBF_ENCRYPTION_KEY}
+  allow-private-targets: ${DBF_ALLOW_PRIVATE_TARGETS:false}

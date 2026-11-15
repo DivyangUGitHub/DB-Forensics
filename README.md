@@ -1,0 +1,35 @@
+# DBForensics
+
+Production database forensics for PostgreSQL. **Status: Phase 1 only** (foundation). No collector, evidence recorder,
+lock analysis, replay or AI exists yet; none of it is claimed.
+
+Research motivation: *Where LLM Agents Get Stuck Debugging Databases: Access More Than Reasoning*
+(arXiv 2611.17304). Not independently verified or reproduced here.
+
+## What Phase 1 does
+Register, log in (Argon2id, 15-minute JWT), create an organisation, register a PostgreSQL instance (password encrypted
+with AES-256-GCM, never returned), test the connection. The test is read-only, time-limited, SSRF-checked and refuses
+superuser roles. Every instance query is scoped to the caller's organisation, resolved server-side.
+
+## Run it
+```
+cp .env.example .env     # fill every value; the file lists the openssl commands
+(cd apps/web && npm install)   # once, to create package-lock.json, then commit it
+docker compose up --build
+```
+Open http://localhost:3000, register, create an organisation, then register the demo target:
+host `target-db`, port `5432`, database `postgres`, user `dbf_monitor`, your `MONITOR_DB_PASSWORD`, sslmode `disable`.
+Health: http://localhost:8080/actuator/health
+
+## Test
+```
+cd apps/api && mvn -B verify     # needs Java 25 and Docker (Testcontainers starts postgres:18)
+```
+
+## Known gaps (do not deploy to production yet)
+- No login throttling, refresh tokens, MFA, roles beyond one admin per organisation. Open self-registration.
+- Tenant isolation is application-level only; PostgreSQL row-level security is not enabled yet.
+- One env-supplied encryption key; no rotation or KMS. JWT signing key is symmetric and env-supplied.
+- DNS rebinding between the SSRF check and the connection is not closed (see `TargetValidator`).
+- Flyway migrations live in `apps/api/src/main/resources/db/migration`, not the top-level `database/` folder.
+- No Kubernetes, Helm, OPA, metrics or tracing.

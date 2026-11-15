@@ -1,0 +1,66 @@
+# Local development only. Credentials come from .env (see .env.example); nothing secret is committed.
+services:
+  meta-db:
+    image: postgres:18
+    environment:
+      POSTGRES_DB: dbforensics
+      POSTGRES_USER: dbf
+      POSTGRES_PASSWORD: ${META_DB_PASSWORD:?set in .env}
+    volumes:
+      - meta-data:/var/lib/postgresql   # PostgreSQL 18 images keep data under /var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dbf -d dbforensics"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # A disposable PostgreSQL to register as a monitored target (host: target-db, user: dbf_monitor).
+  target-db:
+    image: postgres:18
+    environment:
+      POSTGRES_PASSWORD: ${TARGET_DB_PASSWORD:?set in .env}
+      MONITOR_PASSWORD: ${MONITOR_DB_PASSWORD:?set in .env}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - target-data:/var/lib/postgresql
+      - ./database/seed/target-init.sh:/docker-entrypoint-initdb.d/01-monitor.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: ./apps/api
+    depends_on:
+      meta-db: { condition: service_healthy }
+    environment:
+      DB_URL: jdbc:postgresql://meta-db:5432/dbforensics
+      DB_USER: dbf
+      DB_PASSWORD: ${META_DB_PASSWORD}
+      DBF_JWT_SECRET: ${DBF_JWT_SECRET:?set in .env}
+      DBF_ENCRYPTION_KEY: ${DBF_ENCRYPTION_KEY:?set in .env}
+      DBF_ALLOW_PRIVATE_TARGETS: "true"   # dev only: lets the API reach target-db on the Docker network
+    ports:
+      - "127.0.0.1:8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/actuator/health/readiness"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+
+  web:
+    build:
+      context: ./apps/web
+      args:
+        API_URL: http://api:8080
+    depends_on:
+      api: { condition: service_healthy }
+    ports:
+      - "127.0.0.1:3000:3000"
+
+volumes:
+  meta-data:
+  target-data:
