@@ -30,12 +30,14 @@ class InstanceController {
         @Pattern(regexp = "^(disable|require|verify-ca|verify-full)$") String sslmode) {}
 
     record Instance(UUID id, String name, String host, int port, String database, String username, String sslmode,
-                    Boolean lastTestOk, OffsetDateTime lastTestAt, String lastTestMessage) {}
+                    Boolean lastTestOk, OffsetDateTime lastTestAt, String lastTestMessage,
+                    boolean collecting, OffsetDateTime lastCollectAt, String lastCollectError) {}
 
     record TestResult(boolean ok, String message) {}
 
     private static final String COLS =
-        "id, name, host, port, database, username, sslmode, last_test_ok, last_test_at, last_test_message";
+        "id, name, host, port, database, username, sslmode, last_test_ok, last_test_at, last_test_message, "
+        + "collecting, last_collect_at, last_collect_error";
 
     private final JdbcClient db;
     private final Tenants tenants;

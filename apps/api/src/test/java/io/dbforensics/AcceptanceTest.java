@@ -104,6 +104,45 @@ class AcceptanceTest {
         assertTrue(snap.body().contains("sessionsByState") && snap.body().contains("numbackends"), snap.body());
         assertEquals(404, send("GET", "/api/v1/instances/" + monId + "/activity", bob, null).statusCode());
 
+        // Phase 3: snapshots become hash-chained evidence, an incident windows them, tampering is detected.
+        var c1 = send("POST", "/api/v1/instances/" + monId + "/collect", alice, null);
+        assertEquals(200, c1.statusCode(), c1.body());
+        assertEquals(200, send("POST", "/api/v1/instances/" + monId + "/collect", alice, null).statusCode());
+        String evId = field(c1.body(), "evidenceId");
+        var detail = send("GET", "/api/v1/evidence/" + evId, alice, null);
+        assertEquals(200, detail.statusCode(), detail.body());
+        assertTrue(detail.body().contains("\"payload\":{") && detail.body().contains("sessionsByState"), detail.body());
+        assertEquals(404, send("GET", "/api/v1/evidence/" + evId, bob, null).statusCode());
+
+        String from = java.time.Instant.now().minusSeconds(300).toString(), to = java.time.Instant.now().plusSeconds(60).toString();
+        var inc = send("POST", "/api/v1/incidents", alice, "{\"instanceId\":\"" + monId
+            + "\",\"title\":\"controlled test\",\"windowStart\":\"" + from + "\",\"windowEnd\":\"" + to + "\"}");
+        assertEquals(201, inc.statusCode(), inc.body());
+        String incId = field(inc.body(), "id");
+        var tl = send("GET", "/api/v1/incidents/" + incId + "/timeline", alice, null);
+        assertEquals(200, tl.statusCode(), tl.body());
+        assertTrue(tl.body().split("\"seq\":", -1).length - 1 >= 2, tl.body());
+        assertEquals(404, send("GET", "/api/v1/incidents/" + incId + "/timeline", bob, null).statusCode());
+        assertEquals(404, send("POST", "/api/v1/incidents", bob, "{\"instanceId\":\"" + monId
+            + "\",\"title\":\"x\",\"windowStart\":\"" + from + "\",\"windowEnd\":\"" + to + "\"}").statusCode());
+
+        var verifyOk = send("GET", "/api/v1/instances/" + monId + "/evidence/verify", alice, null);
+        assertTrue(verifyOk.body().contains("\"ok\":true"), verifyOk.body());
+
+        try (var conn = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
+             var st = conn.createStatement()) {
+            // The trigger refuses edits...
+            var ex = org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
+                () -> st.execute("update evidence set payload_json = '{}' where seq = 1"));
+            assertTrue(ex.getMessage().contains("append-only"), ex.getMessage());
+            // ...and if someone disables it and edits anyway, verification catches it.
+            st.execute("alter table evidence disable trigger evidence_append_only");
+            st.execute("update evidence set payload_json = replace(payload_json, 'sessionsByState', 'x') where instance_id = '"
+                + monId + "' and seq = 1");
+        }
+        var verifyBad = send("GET", "/api/v1/instances/" + monId + "/evidence/verify", alice, null);
+        assertTrue(verifyBad.body().contains("\"ok\":false") && verifyBad.body().contains("\"brokenAtSeq\":1"), verifyBad.body());
+
         // Bob must not see or touch Alice's instance.
         assertEquals(404, send("GET", "/api/v1/instances/" + id, bob, null).statusCode());
         assertEquals(404, send("POST", "/api/v1/instances/" + id + "/test-connection", bob, null).statusCode());
