@@ -71,12 +71,20 @@ class AcceptanceTest {
 
         String alice = signUp("alice@example.com"), bob = signUp("bob@example.com");
 
+        // A superuser role with a distinctive password: the container's own user/password/database are all "test",
+        // which would appear in any response, so they cannot prove that a password is never returned.
+        String suPass = "Sup3r-secret-xyz-987";
+        try (var conn = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
+             var st = conn.createStatement()) {
+            st.execute("create role su superuser login password '" + suPass + "'");
+        }
         String body = "{\"name\":\"local\",\"host\":\"" + pg.getHost() + "\",\"port\":" + pg.getMappedPort(5432)
-            + ",\"database\":\"" + pg.getDatabaseName() + "\",\"username\":\"" + pg.getUsername()
-            + "\",\"password\":\"" + pg.getPassword() + "\",\"sslmode\":\"disable\"}";
+            + ",\"database\":\"" + pg.getDatabaseName() + "\",\"username\":\"su\""
+            + ",\"password\":\"" + suPass + "\",\"sslmode\":\"disable\"}";
         var created = send("POST", "/api/v1/instances", alice, body);
         assertEquals(201, created.statusCode());
-        assertFalse(created.body().contains(pg.getPassword()), "password must never be returned");
+        assertFalse(created.body().contains(suPass), "password must never be returned");
+        assertFalse(created.body().contains("password"), "no password field in the response");
         String id = field(created.body(), "id");
 
         // The container's default user is a superuser, so the connection guard must refuse it.
@@ -96,8 +104,8 @@ class AcceptanceTest {
             st.execute("grant pg_monitor to mon");
         }
         String monBody = body.replace("\"name\":\"local\"", "\"name\":\"mon\"")
-            .replace("\"username\":\"" + pg.getUsername() + "\"", "\"username\":\"mon\"")
-            .replace("\"password\":\"" + pg.getPassword() + "\"", "\"password\":\"mon-pass-123\"");
+            .replace("\"username\":\"su\"", "\"username\":\"mon\"")
+            .replace("\"password\":\"" + suPass + "\"", "\"password\":\"mon-pass-123\"");
         String monId = field(send("POST", "/api/v1/instances", alice, monBody).body(), "id");
         var snap = send("GET", "/api/v1/instances/" + monId + "/activity", alice, null);
         assertEquals(200, snap.statusCode(), snap.body());
