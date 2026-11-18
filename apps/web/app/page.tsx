@@ -13,6 +13,21 @@ type Point = {
   id: string; seq: number; observedAt: string; hash: string;
   blockedSessions: number | null; longestXactSeconds: number | null; deadlocks: number | null;
 };
+type GNode = {
+  pid: number; depth: number; usename: string | null; state: string | null; waitEvent: string | null; xactSeconds: number | null;
+  waitsFor: { locktype: string; mode: string; relation: string | null; kind: string; meaning: string } | null;
+};
+type GEdge = { blocker: number; blocked: number; waitSeconds: number | null };
+type Graph = {
+  evidenceId: string; observedAt: string; nodes: GNode[]; edges: GEdge[];
+  roots: { pid: number; blockedTotal: number; longestChain: number[] }[]; cycles: number[][];
+};
+type DepGraph = {
+  snapshotsInWindow: number; snapshotsWithBlocking: number; peak: Graph | null;
+  blockers: { pid: number; firstSeen: string; lastSeen: string; snapshots: number; maxBlocked: number }[];
+  deadlocks: { counterFirst: number | null; counterLast: number | null; increases: { seq: number; observedAt: string; from: number; to: number }[] };
+  notes: string[];
+};
 type Verify = { ok: boolean; records: number; headHash?: string | null; brokenAtSeq?: number; problem?: string };
 type Row = Record<string, string | number | null>;
 type Activity = { collectedAt: string; statementsNote?: string } & Record<string, Row[] | string | undefined>;
@@ -45,6 +60,64 @@ function Rows({ title, rows }: { title: string; rows?: Row[] | string }) {
   );
 }
 
+function GraphView({ g }: { g: Graph }) {
+  const colW = 240, rowH = 100, nodeW = 200, nodeH = 76;
+  const cols = new Map<number, GNode[]>();
+  g.nodes.forEach((n) => cols.set(n.depth, [...(cols.get(n.depth) ?? []), n]));
+  const pos = new Map<number, { x: number; y: number }>();
+  let maxRows = 0;
+  cols.forEach((arr, d) => {
+    arr.forEach((n, i) => pos.set(n.pid, { x: 20 + d * colW, y: 20 + i * rowH }));
+    maxRows = Math.max(maxRows, arr.length);
+  });
+  const maxDepth = Math.max(0, ...g.nodes.map((n) => n.depth));
+  const rootPids = new Set(g.roots.map((r) => r.pid));
+  const cyclePids = new Set(g.cycles.flat());
+  return (
+    <div style={{ overflowX: 'auto' }}>
+      <svg width={40 + (maxDepth + 1) * colW} height={40 + maxRows * rowH} role="img" aria-label="lock wait graph">
+        <defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+            <path d="M0,0 L10,5 L0,10 z" fill="currentColor" />
+          </marker>
+        </defs>
+        {g.edges.map((e, i) => {
+          const a = pos.get(e.blocker), b = pos.get(e.blocked);
+          if (!a || !b) return null;
+          const same = a.x === b.x;
+          const x1 = same ? a.x + nodeW / 2 : a.x + nodeW, y1 = same ? a.y + nodeH : a.y + nodeH / 2;
+          const x2 = same ? b.x + nodeW / 2 : b.x, y2 = same ? b.y : b.y + nodeH / 2;
+          return (
+            <g key={i}>
+              <line x1={x1} y1={y1} x2={x2} y2={y2} stroke="currentColor" markerEnd="url(#arrow)" />
+              <text x={(x1 + x2) / 2} y={(y1 + y2) / 2 - 4} fontSize="11" textAnchor="middle" fill="currentColor">
+                {e.waitSeconds != null ? `${e.waitSeconds.toFixed(0)}s` : ''}
+              </text>
+            </g>
+          );
+        })}
+        {g.nodes.map((n) => {
+          const p = pos.get(n.pid)!;
+          const tag = cyclePids.has(n.pid) ? 'in a wait cycle' : rootPids.has(n.pid) ? 'root blocker' : 'blocked';
+          return (
+            <g key={n.pid}>
+              <rect x={p.x} y={p.y} width={nodeW} height={nodeH} rx="6" fill="none" stroke="currentColor"
+                strokeWidth={rootPids.has(n.pid) || cyclePids.has(n.pid) ? 2.5 : 1} />
+              <text x={p.x + 8} y={p.y + 18} fontSize="12" fontWeight="bold" fill="currentColor">pid {n.pid}, {tag}</text>
+              <text x={p.x + 8} y={p.y + 36} fontSize="11" fill="currentColor">
+                {(n.state ?? 'state unknown')}{n.xactSeconds != null ? `, open ${n.xactSeconds.toFixed(0)}s` : ''}
+              </text>
+              <text x={p.x + 8} y={p.y + 54} fontSize="11" fill="currentColor">
+                {n.waitsFor ? `waits: ${n.waitsFor.kind}${n.waitsFor.relation ? ` on ${n.waitsFor.relation}` : ''}` : 'not waiting for a lock'}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
 export default function Home() {
   // shortcut: token lives in memory only (safe from XSS theft, lost on reload); upgrade with refresh tokens in Phase 9.
   const [token, setToken] = useState<string>();
@@ -55,6 +128,7 @@ export default function Home() {
   const [notice, setNotice] = useState<string>();
   const [activity, setActivity] = useState<{ name: string; data: Activity }>();
   const [timeline, setTimeline] = useState<{ title: string; points: Point[] }>();
+  const [dep, setDep] = useState<{ title: string; data: DepGraph }>();
   const authForm = useRef<HTMLFormElement>(null);
 
   const guard = async (fn: () => Promise<void>) => {
@@ -115,6 +189,10 @@ export default function Home() {
   });
   const showTimeline = (inc: Incident) => guard(async () => {
     setTimeline({ title: inc.title, points: await call<Point[]>(`/incidents/${inc.id}/timeline`, {}, token) });
+  });
+
+  const showGraph = (inc: Incident) => guard(async () => {
+    setDep({ title: inc.title, data: await call<DepGraph>(`/incidents/${inc.id}/dependency-graph`, {}, token) });
   });
 
   const nameOf = (id: string) => instances.find((i) => i.id === id)?.name ?? id;
@@ -197,7 +275,7 @@ export default function Home() {
                     <td>{n.title}</td>
                     <td>{nameOf(n.instanceId)}</td>
                     <td>{new Date(n.windowStart).toLocaleString()} to {new Date(n.windowEnd).toLocaleString()}</td>
-                    <td><button onClick={() => showTimeline(n)}>Timeline</button></td>
+                    <td><button onClick={() => showTimeline(n)}>Timeline</button> <button onClick={() => showGraph(n)}>Graph</button></td>
                   </tr>
                 ))}
               </tbody>
@@ -241,6 +319,34 @@ export default function Home() {
                   </tbody>
                 </table>
               )}
+            </section>
+          )}
+
+          {dep && (
+            <section>
+              <h3>Lock dependencies: {dep.title}</h3>
+              <p>
+                {dep.data.snapshotsWithBlocking} of {dep.data.snapshotsInWindow} stored snapshots in this window show blocking.
+                {dep.data.deadlocks.counterFirst != null
+                  ? ` Deadlock counter: ${dep.data.deadlocks.counterFirst} to ${dep.data.deadlocks.counterLast}${dep.data.deadlocks.increases.length ? ` (rose at ${dep.data.deadlocks.increases.map((d) => `#${d.seq}`).join(', ')})` : ''}.`
+                  : ''}
+              </p>
+              {dep.data.peak ? (
+                <>
+                  <h4>Worst moment: {new Date(dep.data.peak.observedAt).toLocaleTimeString()} (arrows point from blocker to blocked)</h4>
+                  <GraphView g={dep.data.peak} />
+                  {dep.data.peak.cycles.length > 0 && <p role="alert">Wait cycle between pids {dep.data.peak.cycles.map((c) => c.join(', ')).join(' | ')}.</p>}
+                  <Rows title="What each waiting session is waiting for" rows={dep.data.peak.nodes.filter((n) => n.waitsFor).map((n) => ({
+                    pid: n.pid, kind: n.waitsFor!.kind, lock: `${n.waitsFor!.locktype} ${n.waitsFor!.mode}`,
+                    relation: n.waitsFor!.relation, meaning: n.waitsFor!.meaning,
+                  }))} />
+                  <Rows title="Blockers across the window" rows={dep.data.blockers.map((b) => ({
+                    pid: b.pid, firstSeen: new Date(b.firstSeen).toLocaleTimeString(), lastSeen: new Date(b.lastSeen).toLocaleTimeString(),
+                    snapshots: b.snapshots, maxBlocked: b.maxBlocked,
+                  }))} />
+                </>
+              ) : <p>No blocking in the stored snapshots of this window.</p>}
+              <ul>{dep.data.notes.map((n, i) => <li key={i}><small>{n}</small></li>)}</ul>
             </section>
           )}
 

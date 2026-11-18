@@ -67,6 +67,15 @@ class Collector {
             from pg_stat_activity a
             cross join lateral unnest(pg_blocking_pids(a.pid)) as b(pid)
             where a.datname = current_database()"""));
+        // What each waiting session is waiting for. Additive: older evidence simply lacks this section.
+        out.put("lockWaits", rows(c, """
+            select l.pid, l.locktype, l.mode,
+                   case when l.relation is not null
+                         and l.database = (select oid from pg_database where datname = current_database())
+                        then l.relation::regclass::text end as relation
+            from pg_locks l
+            where not l.granted and l.pid <> pg_backend_pid()
+              and l.pid in (select pid from pg_stat_activity where datname = current_database())"""));
         out.put("database", rows(c, """
             select numbackends, xact_commit, xact_rollback, deadlocks, blks_read, blks_hit, temp_files, temp_bytes
             from pg_stat_database where datname = current_database()"""));

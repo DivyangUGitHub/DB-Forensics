@@ -137,6 +137,51 @@ class AcceptanceTest {
         var verifyOk = send("GET", "/api/v1/instances/" + monId + "/evidence/verify", alice, null);
         assertTrue(verifyOk.body().contains("\"ok\":true"), verifyOk.body());
 
+        // Phase 4: a real lock wait is captured, graphed and attributed to the right blocker.
+        try (var lockA = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
+             var lockB = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
+             var lockChk = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword())) {
+            try (var st = lockA.createStatement()) {
+                st.execute("create table lock_demo(id int primary key, v int)");
+                st.execute("insert into lock_demo values (1, 0)");
+            }
+            lockA.setAutoCommit(false);
+            try (var st = lockA.createStatement()) { st.execute("update lock_demo set v = v + 1 where id = 1"); } // holds the row lock
+            Thread waiter = new Thread(() -> {
+                try (var st = lockB.createStatement()) { st.execute("update lock_demo set v = v + 10 where id = 1"); }
+                catch (Exception ignored) { /* ends when the blocker rolls back */ }
+            });
+            waiter.start();
+            boolean blocked = false;
+            long deadline = System.currentTimeMillis() + 10_000;
+            while (!blocked && System.currentTimeMillis() < deadline) {
+                try (var st = lockChk.createStatement();
+                     var rs = st.executeQuery("select count(*) from pg_stat_activity where wait_event_type = 'Lock'")) {
+                    rs.next();
+                    blocked = rs.getInt(1) > 0;
+                }
+                if (!blocked) Thread.sleep(100);
+            }
+            assertTrue(blocked, "the second session should be waiting for the first");
+
+            var lockSnap = send("POST", "/api/v1/instances/" + monId + "/collect", alice, null);
+            assertEquals(200, lockSnap.statusCode(), lockSnap.body());
+            String lockEv = field(lockSnap.body(), "evidenceId");
+            var lg = send("GET", "/api/v1/evidence/" + lockEv + "/lock-graph", alice, null);
+            assertEquals(200, lg.statusCode(), lg.body());
+            assertTrue(lg.body().contains("\"blockedTotal\":1"), lg.body());
+            assertTrue(lg.body().contains("\"kind\":\"row/transaction\""), lg.body());
+            assertEquals(404, send("GET", "/api/v1/evidence/" + lockEv + "/lock-graph", bob, null).statusCode());
+
+            var dep = send("GET", "/api/v1/incidents/" + incId + "/dependency-graph", alice, null);
+            assertEquals(200, dep.statusCode(), dep.body());
+            assertTrue(dep.body().contains("\"snapshotsWithBlocking\":1") && dep.body().contains("\"peak\":{"), dep.body());
+            assertEquals(404, send("GET", "/api/v1/incidents/" + incId + "/dependency-graph", bob, null).statusCode());
+
+            lockA.rollback();
+            waiter.join(10_000);
+        }
+
         try (var conn = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
              var st = conn.createStatement()) {
             // The trigger refuses edits...

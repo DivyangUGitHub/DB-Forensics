@@ -1,6 +1,6 @@
 # DBForensics
 
-Production database forensics for PostgreSQL. **Status: Phases 1 to 3** (foundation, live snapshot, evidence recorder). No deadlock analysis, query-plan capture,
+Production database forensics for PostgreSQL. **Status: Phases 1 to 4** (foundation, live snapshot, evidence recorder, lock graphs). No query-plan capture,
 replay, root-cause engine or AI exists yet; none of it is claimed.
 
 Research motivation: *Where LLM Agents Get Stuck Debugging Databases: Access More Than Reasoning*
@@ -17,6 +17,10 @@ superuser roles. Every instance query is scoped to the caller's organisation, re
 - **Evidence**: each snapshot is appended to a per-instance hash chain (`evidence` table, append-only trigger). Switch a
   collector on (every 15 s) or press **Collect now**. **Verify chain** recomputes it.
 - **Incidents**: a title and a time window on one instance. The timeline lists the stored snapshots in that window.
+
+- **Lock graphs** (Phase 4): each snapshot also records what every waiting session waits for. From stored evidence you get a
+  wait-for graph per snapshot (root blockers, how many sessions sit behind each, longest chain, cycles) and, per incident, every
+  blocking episode in its window, the worst moment drawn as a graph, and the deadlock counter's movement.
 
 ## Run it
 ```
@@ -38,6 +42,8 @@ cd apps/api && mvn -B verify     # needs Java 25 and Docker (Testcontainers star
   write access from rewriting the whole chain, and it cannot detect records removed from the end. Signed checkpoints are not built.
 - Snapshots only show what PostgreSQL exposes at each poll. Anything that starts and ends between two polls (15 s by default)
   is not recorded. No transaction history is reconstructed or invented.
+- Lock graphs cover only stored snapshots. A deadlock is resolved by PostgreSQL within about a second, so its cycle is rarely
+  visible; the counter shows that one happened, the server log (not read yet) holds the detail. Sessions are matched by pid only.
 - Not built yet: retention policy, redaction metadata, event types other than `snapshot`, incident auto-detection.
 
 ## Known gaps (do not deploy to production yet)
