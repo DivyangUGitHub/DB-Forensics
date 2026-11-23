@@ -41,7 +41,10 @@ class TargetConnector {
         p.setProperty("loginTimeout", "5");
         p.setProperty("socketTimeout", "10");
         p.setProperty("ApplicationName", "dbforensics");
-        p.setProperty("options", "-c statement_timeout=5000 -c default_transaction_read_only=on");
+        // lock_timeout bounds how long planning or a catalog read may wait behind someone else's lock.
+        p.setProperty("options", "-c statement_timeout=5000 -c lock_timeout=2000 -c default_transaction_read_only=on");
+        // Simple query mode: EXPLAIN (GENERIC_PLAN) accepts $1-style placeholders only when the server sees the text as is.
+        p.setProperty("preferQueryMode", "simple");
         String host = c.host().contains(":") ? "[" + c.host() + "]" : c.host();
 
         try (Connection conn = DriverManager.getConnection("jdbc:postgresql://" + host + ":" + c.port() + "/" + c.database(), p)) {

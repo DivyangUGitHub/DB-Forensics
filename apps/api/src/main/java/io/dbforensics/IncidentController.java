@@ -74,7 +74,7 @@ class IncidentController {
                       from jsonb_array_elements(coalesce(payload_json::jsonb -> 'longTransactions', '[]'::jsonb)) x) as longest_xact_seconds,
                    (payload_json::jsonb #>> '{database,0,deadlocks}')::bigint as deadlocks
             from evidence
-            where instance_id = :i and org_id = :o and observed_at between :s and :e
+            where instance_id = :i and org_id = :o and event_type = 'snapshot' and observed_at between :s and :e
             order by seq limit\s""" + MAX_POINTS)
             .param("i", inc.instanceId()).param("o", org).param("s", inc.windowStart()).param("e", inc.windowEnd())
             .query(Point.class).list();

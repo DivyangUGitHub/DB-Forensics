@@ -101,12 +101,12 @@ class LockGraphService {
         if (win.isEmpty()) return null;
         Win w = win.get();
 
-        Integer inWindow = db.sql("select count(*) from evidence where instance_id = :i and org_id = :o and observed_at between :s and :e")
+        Integer inWindow = db.sql("select count(*) from evidence where instance_id = :i and org_id = :o and event_type = 'snapshot' and observed_at between :s and :e")
             .param("i", w.instanceId()).param("o", org).param("s", w.windowStart()).param("e", w.windowEnd()).query(Integer.class).single();
 
         List<S> rows = db.sql("select e.id as evidence_id, e.seq, e.observed_at, (x ->> 'blocked_pid')::int as blocked, "
                 + "(x ->> 'blocking_pid')::int as blocker from evidence e cross join lateral jsonb_array_elements(" + BLOCKING + ") x "
-                + "where e.instance_id = :i and e.org_id = :o and e.observed_at between :s and :e order by e.seq limit " + MAX_ROWS)
+                + "where e.instance_id = :i and e.org_id = :o and e.event_type = 'snapshot' and e.observed_at between :s and :e order by e.seq limit " + MAX_ROWS)
             .param("i", w.instanceId()).param("o", org).param("s", w.windowStart()).param("e", w.windowEnd()).query(S.class).list();
         Map<UUID, List<S>> bySnapshot = new LinkedHashMap<>();
         for (S s : rows) bySnapshot.computeIfAbsent(s.evidenceId(), k -> new ArrayList<>()).add(s);
@@ -128,7 +128,7 @@ class LockGraphService {
         }
 
         List<DL> counters = db.sql("select e.seq, e.observed_at, (e.payload_json::jsonb #>> '{database,0,deadlocks}')::bigint as deadlocks "
-                + "from evidence e where e.instance_id = :i and e.org_id = :o and e.observed_at between :s and :e order by e.seq limit 2000")
+                + "from evidence e where e.instance_id = :i and e.org_id = :o and e.event_type = 'snapshot' and e.observed_at between :s and :e order by e.seq limit 2000")
             .param("i", w.instanceId()).param("o", org).param("s", w.windowStart()).param("e", w.windowEnd()).query(DL.class).list();
         Long first = null, last = null, prev = null;
         List<Map<String, Object>> increases = new ArrayList<>();

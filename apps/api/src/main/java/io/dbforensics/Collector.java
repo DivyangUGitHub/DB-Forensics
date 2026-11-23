@@ -90,7 +90,7 @@ class Collector {
                            round(mean_exec_time::numeric, 2) as mean_ms, rows
                     from pg_stat_statements
                     where dbid = (select oid from pg_database where datname = current_database())
-                    order by total_exec_time desc limit 20"""));
+                    order by total_exec_time desc limit 50"""));
             } catch (SQLException e) {
                 out.put("statementsNote", "pg_stat_statements is installed but not readable (SQLSTATE " + e.getSQLState()
                     + "); check shared_preload_libraries and privileges");

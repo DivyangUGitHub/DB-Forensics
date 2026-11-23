@@ -1,7 +1,7 @@
 # DBForensics
 
-Production database forensics for PostgreSQL. **Status: Phases 1 to 4** (foundation, live snapshot, evidence recorder, lock graphs). No query-plan capture,
-replay, root-cause engine or AI exists yet; none of it is claimed.
+Production database forensics for PostgreSQL. **Status: Phases 1 to 5** (foundation, live snapshot, evidence recorder, lock graphs, query performance). No replay,
+root-cause engine or AI exists yet; none of it is claimed.
 
 Research motivation: *Where LLM Agents Get Stuck Debugging Databases: Access More Than Reasoning*
 (arXiv 2611.17304). Not independently verified or reproduced here.
@@ -21,6 +21,12 @@ superuser roles. Every instance query is scoped to the caller's organisation, re
 - **Lock graphs** (Phase 4): each snapshot also records what every waiting session waits for. From stored evidence you get a
   wait-for graph per snapshot (root blockers, how many sessions sit behind each, longest chain, cycles) and, per incident, every
   blocking episode in its window, the worst moment drawn as a graph, and the deadlock counter's movement.
+
+- **Query performance** (Phase 5): an incident's window is compared with the window of equal length before it. Queries are
+  identified by PostgreSQL's `queryid`; no query text is stored. A query whose average time per call at least doubled and rose
+  by at least 5 ms is marked `regressed`. **Capture plan** runs `EXPLAIN (GENERIC_PLAN)` for one statement the server itself
+  recorded (the caller sends only a queryid, never SQL). It does not run the statement, but planning can briefly take locks on the
+  tables involved (bounded by `lock_timeout` 2 s and `statement_timeout` 5 s). Only the plan is stored, not the text.
 
 ## Run it
 ```
@@ -44,6 +50,8 @@ cd apps/api && mvn -B verify     # needs Java 25 and Docker (Testcontainers star
   is not recorded. No transaction history is reconstructed or invented.
 - Lock graphs cover only stored snapshots. A deadlock is resolved by PostgreSQL within about a second, so its cycle is rarely
   visible; the counter shows that one happened, the server log (not read yet) holds the detail. Sessions are matched by pid only.
+- Query statistics are as good as the stored snapshots: each keeps the 50 statements with the most cumulative time, so a query that
+  is only recently slow can be missing until it accumulates. A regression shows that time per call rose, not why.
 - Not built yet: retention policy, redaction metadata, event types other than `snapshot`, incident auto-detection.
 
 ## Known gaps (do not deploy to production yet)

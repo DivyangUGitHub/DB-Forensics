@@ -1,9 +1,5 @@
 package io.dbforensics;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
-
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -11,6 +7,10 @@ import java.net.http.HttpResponse;
 import java.util.Base64;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -24,7 +24,8 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 @Testcontainers
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class AcceptanceTest {
-    @Container static final PostgreSQLContainer pg = new PostgreSQLContainer("postgres:18");
+    @Container static final PostgreSQLContainer pg = new PostgreSQLContainer("postgres:18")
+        .withCommand("postgres", "-c", "shared_preload_libraries=pg_stat_statements");
 
     @DynamicPropertySource
     static void props(DynamicPropertyRegistry r) {
@@ -142,8 +143,13 @@ class AcceptanceTest {
              var lockB = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
              var lockChk = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword())) {
             try (var st = lockA.createStatement()) {
-                st.execute("create table lock_demo(id int primary key, v int)");
-                st.execute("insert into lock_demo values (1, 0)");
+                
+            st.execute("create table lock_demo(id int primary key, v int)");
+            st.execute("insert into lock_demo values (1, 0)");
+
+            // Allow the monitoring role to explain queries on this test table.
+            st.execute("grant select on table public.lock_demo to mon");
+
             }
             lockA.setAutoCommit(false);
             try (var st = lockA.createStatement()) { st.execute("update lock_demo set v = v + 1 where id = 1"); } // holds the row lock
@@ -181,6 +187,38 @@ class AcceptanceTest {
             lockA.rollback();
             waiter.join(10_000);
         }
+
+        // Phase 5: query statistics, then a plan for one query, with no raw query text stored.
+        String qid = null;
+        try (var admin = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
+             var st = admin.createStatement()) {
+            st.execute("create extension if not exists pg_stat_statements");
+            for (int i = 0; i < 8; i++) st.execute("select count(*) from lock_demo where id = " + i);
+            assertEquals(200, send("POST", "/api/v1/instances/" + monId + "/collect", alice, null).statusCode());
+            for (int i = 0; i < 8; i++) st.execute("select count(*) from lock_demo where id = " + i);
+            assertEquals(200, send("POST", "/api/v1/instances/" + monId + "/collect", alice, null).statusCode());
+            try (var rs = st.executeQuery("select queryid::text from pg_stat_statements where query like 'select count(*) from lock_demo%' limit 1")) {
+                assertTrue(rs.next(), "the test statement should be recorded by pg_stat_statements");
+                qid = rs.getString(1);
+            }
+        }
+        var qr = send("GET", "/api/v1/incidents/" + incId + "/queries", alice, null);
+        assertEquals(200, qr.statusCode(), qr.body());
+        assertTrue(qr.body().contains("\"top\":[") && qr.body().contains("\"changes\":["), qr.body());
+        assertEquals(404, send("GET", "/api/v1/incidents/" + incId + "/queries", bob, null).statusCode());
+
+        var plan = send("POST", "/api/v1/instances/" + monId + "/plans", alice, "{\"queryId\":\"" + qid + "\"}");
+        assertEquals(201, plan.statusCode(), plan.body());
+        assertTrue(plan.body().contains("lock_demo"), plan.body());          // shown to the caller now
+        String planEv = field(plan.body(), "evidenceId");
+        var planSummary = send("GET", "/api/v1/evidence/" + planEv + "/plan-summary", alice, null);
+        assertEquals(200, planSummary.statusCode(), planSummary.body());
+        assertTrue(planSummary.body().contains("\"relation\":\"lock_demo\""), planSummary.body());
+        assertFalse(send("GET", "/api/v1/evidence/" + planEv, alice, null).body().contains("select count"), "raw query text must not be stored");
+        assertEquals(404, send("GET", "/api/v1/evidence/" + planEv + "/plan-summary", bob, null).statusCode());
+        assertEquals(404, send("POST", "/api/v1/instances/" + monId + "/plans", bob, "{\"queryId\":\"" + qid + "\"}").statusCode());
+        assertEquals(404, send("POST", "/api/v1/instances/" + monId + "/plans", alice, "{\"queryId\":\"1\"}").statusCode());
+        assertEquals(400, send("POST", "/api/v1/instances/" + monId + "/plans", alice, "{\"queryId\":\"abc\"}").statusCode());
 
         try (var conn = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
              var st = conn.createStatement()) {

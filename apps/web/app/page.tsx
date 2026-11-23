@@ -28,6 +28,20 @@ type DepGraph = {
   deadlocks: { counterFirst: number | null; counterLast: number | null; increases: { seq: number; observedAt: string; from: number; to: number }[] };
   notes: string[];
 };
+type QRow = { queryId: string; calls: number; totalMs: number; meanMs: number; rows: number; sharePct: number };
+type QChange = {
+  queryId: string; status: string; calls: number; meanMs: number; baselineMeanMs: number | null; ratio: number | null;
+  impactMs: number; confidence: string; note: string;
+};
+type QueryReport = {
+  windowStart: string; windowEnd: string; baselineStart: string; snapshotsInWindow: number; snapshotsInBaseline: number;
+  top: QRow[]; changes: QChange[]; notes: string[];
+};
+type PlanSummary = {
+  evidenceId: string; capturedAt: string; limitations: string;
+  nodes: { nodeType: string; relation: string | null; index: string | null; planRows: number | null; totalCost: number | null; condition: string | null }[];
+  findings: { finding: string; confidence: string; evidence: string; alternatives: string[]; nextStep: string }[];
+};
 type Verify = { ok: boolean; records: number; headHash?: string | null; brokenAtSeq?: number; problem?: string };
 type Row = Record<string, string | number | null>;
 type Activity = { collectedAt: string; statementsNote?: string } & Record<string, Row[] | string | undefined>;
@@ -129,6 +143,8 @@ export default function Home() {
   const [activity, setActivity] = useState<{ name: string; data: Activity }>();
   const [timeline, setTimeline] = useState<{ title: string; points: Point[] }>();
   const [dep, setDep] = useState<{ title: string; data: DepGraph }>();
+  const [qrep, setQrep] = useState<{ title: string; instanceId: string; data: QueryReport }>();
+  const [plan, setPlan] = useState<{ queryId: string; text: string; summary: PlanSummary }>();
   const authForm = useRef<HTMLFormElement>(null);
 
   const guard = async (fn: () => Promise<void>) => {
@@ -193,6 +209,17 @@ export default function Home() {
 
   const showGraph = (inc: Incident) => guard(async () => {
     setDep({ title: inc.title, data: await call<DepGraph>(`/incidents/${inc.id}/dependency-graph`, {}, token) });
+  });
+
+  const showQueries = (inc: Incident) => guard(async () => {
+    setPlan(undefined);
+    setQrep({ title: inc.title, instanceId: inc.instanceId, data: await call<QueryReport>(`/incidents/${inc.id}/queries`, {}, token) });
+  });
+  const capturePlan = (instanceId: string, queryId: string) => guard(async () => {
+    const r = await call<{ evidenceId: string; normalizedText: string }>(`/instances/${instanceId}/plans`,
+      { method: 'POST', body: JSON.stringify({ queryId }) }, token);
+    const summary = await call<PlanSummary>(`/evidence/${r.evidenceId}/plan-summary`, {}, token);
+    setPlan({ queryId, text: r.normalizedText, summary });
   });
 
   const nameOf = (id: string) => instances.find((i) => i.id === id)?.name ?? id;
@@ -275,7 +302,7 @@ export default function Home() {
                     <td>{n.title}</td>
                     <td>{nameOf(n.instanceId)}</td>
                     <td>{new Date(n.windowStart).toLocaleString()} to {new Date(n.windowEnd).toLocaleString()}</td>
-                    <td><button onClick={() => showTimeline(n)}>Timeline</button> <button onClick={() => showGraph(n)}>Graph</button></td>
+                    <td><button onClick={() => showTimeline(n)}>Timeline</button> <button onClick={() => showGraph(n)}>Graph</button> <button onClick={() => showQueries(n)}>Queries</button></td>
                   </tr>
                 ))}
               </tbody>
@@ -347,6 +374,70 @@ export default function Home() {
                 </>
               ) : <p>No blocking in the stored snapshots of this window.</p>}
               <ul>{dep.data.notes.map((n, i) => <li key={i}><small>{n}</small></li>)}</ul>
+            </section>
+          )}
+
+          {qrep && (
+            <section>
+              <h3>Queries: {qrep.title}</h3>
+              <p>
+                Window {new Date(qrep.data.windowStart).toLocaleTimeString()} to {new Date(qrep.data.windowEnd).toLocaleTimeString()}
+                ({qrep.data.snapshotsInWindow} snapshots), compared with the same length before it, from{' '}
+                {new Date(qrep.data.baselineStart).toLocaleTimeString()} ({qrep.data.snapshotsInBaseline} snapshots).
+              </p>
+              <h4>Changes in average time per call</h4>
+              {qrep.data.changes.length === 0 ? <p>No query ran often enough in this window to compare.</p> : (
+                <table cellPadding={4}>
+                  <thead><tr><th align="left">query id</th><th align="left">status</th><th align="left">calls</th><th align="left">avg ms now</th>
+                    <th align="left">avg ms before</th><th align="left">x</th><th align="left">extra ms in window</th><th align="left">confidence</th><th /></tr></thead>
+                  <tbody>
+                    {qrep.data.changes.map((c) => (
+                      <tr key={c.queryId} title={c.note}>
+                        <td><code>{c.queryId}</code></td><td>{c.status}</td><td>{c.calls}</td><td>{c.meanMs.toFixed(2)}</td>
+                        <td>{c.baselineMeanMs != null ? c.baselineMeanMs.toFixed(2) : ''}</td>
+                        <td>{c.ratio != null ? c.ratio.toFixed(1) : ''}</td><td>{c.impactMs.toFixed(0)}</td><td>{c.confidence}</td>
+                        <td><button onClick={() => capturePlan(qrep.instanceId, c.queryId)}>Capture plan</button></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              <h4>Where the time went in this window</h4>
+              {qrep.data.top.length === 0 ? <p>No statement activity stored in this window (is pg_stat_statements installed?).</p> : (
+                <table cellPadding={4}>
+                  <thead><tr><th align="left">query id</th><th align="left">calls</th><th align="left">total ms</th><th align="left">avg ms</th>
+                    <th align="left">rows</th><th align="left">share %</th><th /></tr></thead>
+                  <tbody>
+                    {qrep.data.top.map((r) => (
+                      <tr key={r.queryId}>
+                        <td><code>{r.queryId}</code></td><td>{r.calls}</td><td>{r.totalMs.toFixed(1)}</td><td>{r.meanMs.toFixed(2)}</td>
+                        <td>{r.rows}</td><td>{r.sharePct.toFixed(0)}</td>
+                        <td><button onClick={() => capturePlan(qrep.instanceId, r.queryId)}>Capture plan</button></td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              {plan && (
+                <div>
+                  <h4>Plan for query {plan.queryId} <small>(estimated, captured {new Date(plan.summary.capturedAt).toLocaleTimeString()})</small></h4>
+                  <p><small>Statement as the server recorded it (shown now, not stored):</small></p>
+                  <pre style={{ whiteSpace: 'pre-wrap' }}>{plan.text}</pre>
+                  <Rows title="Plan steps" rows={plan.summary.nodes.map((n) => ({
+                    step: n.nodeType, on: n.relation ?? n.index, estRows: n.planRows != null ? Math.round(n.planRows) : null,
+                    cost: n.totalCost != null ? Math.round(n.totalCost) : null, condition: n.condition,
+                  }))} />
+                  {plan.summary.findings.length === 0 ? <p>No rule matched this plan. That is not proof that it is efficient.</p> : plan.summary.findings.map((f, i) => (
+                    <div key={i}>
+                      <p><strong>{f.finding}</strong> (confidence: {f.confidence})<br />{f.evidence}</p>
+                      <ul>{f.alternatives.map((a, j) => <li key={j}><small>Could also be: {a}</small></li>)}</ul>
+                      <p><small>Next step: {f.nextStep}</small></p>
+                    </div>
+                  ))}
+                  <p><small>{plan.summary.limitations}</small></p>
+                </div>
+              )}
+              <ul>{qrep.data.notes.map((n, i) => <li key={i}><small>{n}</small></li>)}</ul>
             </section>
           )}
 
