@@ -42,6 +42,10 @@ type PlanSummary = {
   nodes: { nodeType: string; relation: string | null; index: string | null; planRows: number | null; totalCost: number | null; condition: string | null }[];
   findings: { finding: string; confidence: string; evidence: string; alternatives: string[]; nextStep: string }[];
 };
+type Replay = {
+  id: string; incidentId: string | null; scenario: string; seed: number; status: string; exact: boolean;
+  createdAt: string; finishedAt: string | null; error: string | null;
+};
 type Verify = { ok: boolean; records: number; headHash?: string | null; brokenAtSeq?: number; problem?: string };
 type Row = Record<string, string | number | null>;
 type Activity = { collectedAt: string; statementsNote?: string } & Record<string, Row[] | string | undefined>;
@@ -145,6 +149,8 @@ export default function Home() {
   const [dep, setDep] = useState<{ title: string; data: DepGraph }>();
   const [qrep, setQrep] = useState<{ title: string; instanceId: string; data: QueryReport }>();
   const [plan, setPlan] = useState<{ queryId: string; text: string; summary: PlanSummary }>();
+  const [replays, setReplays] = useState<Replay[]>([]);
+  const [replayView, setReplayView] = useState<string>();
   const authForm = useRef<HTMLFormElement>(null);
 
   const guard = async (fn: () => Promise<void>) => {
@@ -158,10 +164,17 @@ export default function Home() {
     if (o.length) {
       setInstances(await call<Instance[]>('/instances', {}, t));
       setIncidents(await call<Incident[]>('/incidents', {}, t));
+      setReplays(await call<Replay[]>('/replays', {}, t));
     }
   }), []);
 
   useEffect(() => { if (token) load(token); }, [token, load]);
+
+  useEffect(() => {
+    if (!token || !replays.some((r) => r.status === 'queued' || r.status === 'running')) return;
+    const timer = setTimeout(() => load(token), 3000);
+    return () => clearTimeout(timer);
+  }, [token, replays, load]);
 
   const auth = (mode: 'login' | 'register') => guard(async () => {
     const f = Object.fromEntries(new FormData(authForm.current!)) as Record<string, string>;
@@ -220,6 +233,11 @@ export default function Home() {
       { method: 'POST', body: JSON.stringify({ queryId }) }, token);
     const summary = await call<PlanSummary>(`/evidence/${r.evidenceId}/plan-summary`, {}, token);
     setPlan({ queryId, text: r.normalizedText, summary });
+  });
+
+  const viewReplay = (r: Replay) => guard(async () => {
+    const detail = await call<unknown>(`/replays/${r.id}`, {}, token);
+    setReplayView(JSON.stringify(detail, null, 2));
   });
 
   const nameOf = (id: string) => instances.find((i) => i.id === id)?.name ?? id;
@@ -440,6 +458,51 @@ export default function Home() {
               <ul>{qrep.data.notes.map((n, i) => <li key={i}><small>{n}</small></li>)}</ul>
             </section>
           )}
+
+          <h2>Replays</h2>
+          <p><small>
+            A replay rebuilds the shape of an incident on synthetic data in a throwaway database on a separate, isolated instance.
+            It is approximate, never exact, and never touches a monitored database.
+          </small></p>
+          {replays.length === 0 ? <p>No replays yet.</p> : (
+            <table cellPadding={6}>
+              <thead><tr><th align="left">Scenario</th><th align="left">Seed</th><th align="left">Status</th><th align="left">Started</th><th /></tr></thead>
+              <tbody>
+                {replays.map((r) => (
+                  <tr key={r.id}>
+                    <td>{r.scenario}</td><td>{r.seed}</td>
+                    <td>{r.status}{r.error ? `: ${r.error}` : ''}{r.exact ? ' (exact)' : ' (approximate)'}</td>
+                    <td>{new Date(r.createdAt).toLocaleTimeString()}</td>
+                    <td><button onClick={() => viewReplay(r)}>View</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          <form onSubmit={submit('/replays', (f) => ({
+            scenario: f.scenario,
+            seed: f.seed ? Number(f.seed) : null,
+            depth: f.depth ? Number(f.depth) : null,
+            repeat: Number(f.repeat),
+            incidentId: f.incidentId || null,
+          }))}>
+            <h3>Run a replay</h3>
+            <select name="scenario" defaultValue="LOCK_CHAIN">
+              <option value="LOCK_CHAIN">LOCK_CHAIN: sessions blocking in a line</option>
+              <option value="DEADLOCK">DEADLOCK: two sessions locking in opposite order</option>
+              <option value="SLOW_QUERY">SLOW_QUERY: a query that loses its index</option>
+            </select>{' '}
+            <label>seed <input name="seed" type="number" placeholder="1" style={{ width: 70 }} /></label>{' '}
+            <label>depth <input name="depth" type="number" min={2} max={5} placeholder="auto" style={{ width: 70 }} /></label>{' '}
+            <label>runs <input name="repeat" type="number" min={1} max={3} defaultValue={2} style={{ width: 50 }} /></label>{' '}
+            <select name="incidentId" defaultValue="">
+              <option value="">no incident</option>
+              {incidents.map((n) => <option key={n.id} value={n.id}>{n.title}</option>)}
+            </select>{' '}
+            <button type="submit">Start</button>
+            <p><small>Depth applies to LOCK_CHAIN; with an incident and no depth, the incident's longest blocking chain is used. Runs repeat the scenario to check it reproduces.</small></p>
+          </form>
+          {replayView && <pre style={{ whiteSpace: 'pre-wrap' }}>{replayView}</pre>}
 
           <form onSubmit={submit('/instances', (f) => ({ ...f, port: Number(f.port) }))}>
             <h3>Register an instance</h3>

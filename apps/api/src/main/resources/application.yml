@@ -18,3 +18,7 @@ dbf:
   jwt-secret: ${DBF_JWT_SECRET}
   encryption-key: ${DBF_ENCRYPTION_KEY}
   allow-private-targets: ${DBF_ALLOW_PRIVATE_TARGETS:false}
+  replay:
+    url: ${DBF_REPLAY_URL:}
+    user: ${DBF_REPLAY_USER:}
+    password: ${DBF_REPLAY_PASSWORD:}

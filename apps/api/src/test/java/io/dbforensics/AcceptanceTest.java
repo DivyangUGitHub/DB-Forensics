@@ -1,5 +1,9 @@
 package io.dbforensics;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -7,10 +11,6 @@ import java.net.http.HttpResponse;
 import java.util.Base64;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -26,6 +26,8 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 class AcceptanceTest {
     @Container static final PostgreSQLContainer pg = new PostgreSQLContainer("postgres:18")
         .withCommand("postgres", "-c", "shared_preload_libraries=pg_stat_statements");
+    /** A separate instance for replays: never a monitored target. */
+    @Container static final PostgreSQLContainer pgReplay = new PostgreSQLContainer("postgres:18");
 
     @DynamicPropertySource
     static void props(DynamicPropertyRegistry r) {
@@ -35,6 +37,9 @@ class AcceptanceTest {
         r.add("dbf.jwt-secret", () -> "test-secret-test-secret-test-secret-123");
         r.add("dbf.encryption-key", () -> Base64.getEncoder().encodeToString(new byte[32]));
         r.add("dbf.allow-private-targets", () -> "true");
+        r.add("dbf.replay.url", pgReplay::getJdbcUrl);
+        r.add("dbf.replay.user", () -> "replay");
+        r.add("dbf.replay.password", () -> "replay-pass-123");
     }
 
     @Value("${local.server.port}") int port;
@@ -52,6 +57,17 @@ class AcceptanceTest {
         Matcher m = Pattern.compile("\"" + name + "\":\"([^\"]+)\"").matcher(body);
         assertTrue(m.find(), body);
         return m.group(1);
+    }
+
+    /** Polls a replay until it finishes; replays run in the background. */
+    String awaitReplay(String token, String id) throws Exception {
+        long deadline = System.currentTimeMillis() + 150_000;
+        while (System.currentTimeMillis() < deadline) {
+            String body = send("GET", "/api/v1/replays/" + id, token, null).body();
+            if (body.contains("\"status\":\"done\"") || body.contains("\"status\":\"failed\"")) return body;
+            Thread.sleep(1000);
+        }
+        throw new AssertionError("replay " + id + " did not finish in time");
     }
 
     String signUp(String email) throws Exception {
@@ -143,13 +159,8 @@ class AcceptanceTest {
              var lockB = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
              var lockChk = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword())) {
             try (var st = lockA.createStatement()) {
-                
-            st.execute("create table lock_demo(id int primary key, v int)");
-            st.execute("insert into lock_demo values (1, 0)");
-
-            // Allow the monitoring role to explain queries on this test table.
-            st.execute("grant select on table public.lock_demo to mon");
-
+                st.execute("create table lock_demo(id int primary key, v int)");
+                st.execute("insert into lock_demo values (1, 0)");
             }
             lockA.setAutoCommit(false);
             try (var st = lockA.createStatement()) { st.execute("update lock_demo set v = v + 1 where id = 1"); } // holds the row lock
@@ -219,6 +230,39 @@ class AcceptanceTest {
         assertEquals(404, send("POST", "/api/v1/instances/" + monId + "/plans", bob, "{\"queryId\":\"" + qid + "\"}").statusCode());
         assertEquals(404, send("POST", "/api/v1/instances/" + monId + "/plans", alice, "{\"queryId\":\"1\"}").statusCode());
         assertEquals(400, send("POST", "/api/v1/instances/" + monId + "/plans", alice, "{\"queryId\":\"abc\"}").statusCode());
+
+        // Phase 6: three scenarios replay in a throwaway database on a separate instance, and reproduce.
+        try (var rc = java.sql.DriverManager.getConnection(pgReplay.getJdbcUrl(), pgReplay.getUsername(), pgReplay.getPassword());
+             var st = rc.createStatement()) {
+            st.execute("create role replay login createdb password 'replay-pass-123'");
+            st.execute("grant pg_monitor to replay");
+        }
+        var chainStart = send("POST", "/api/v1/replays", alice, "{\"scenario\":\"LOCK_CHAIN\",\"depth\":3,\"repeat\":2,\"seed\":7}");
+        assertEquals(202, chainStart.statusCode(), chainStart.body());
+        String chainBody = awaitReplay(alice, field(chainStart.body(), "id"));
+        assertTrue(chainBody.contains("\"status\":\"done\""), chainBody);
+        assertTrue(chainBody.contains("\"signature\":\"roots=1;blocked=2;chain=3;cycles=0\""), chainBody);
+        assertTrue(chainBody.contains("\"reproducible\":true") && chainBody.contains("\"exact\":false"), chainBody);
+
+        var dlStart = send("POST", "/api/v1/replays", alice, "{\"scenario\":\"DEADLOCK\",\"repeat\":2}");
+        assertEquals(202, dlStart.statusCode(), dlStart.body());
+        String dlBody = awaitReplay(alice, field(dlStart.body(), "id"));
+        assertTrue(dlBody.contains("\"signature\":\"victims=1;deadlockDetected=true\"") && dlBody.contains("\"reproducible\":true"), dlBody);
+
+        var slowStart = send("POST", "/api/v1/replays", alice, "{\"scenario\":\"SLOW_QUERY\",\"repeat\":2,\"seed\":3}");
+        assertEquals(202, slowStart.statusCode(), slowStart.body());
+        String slowId = field(slowStart.body(), "id");
+        String slowBody = awaitReplay(alice, slowId);
+        assertTrue(slowBody.contains("\"signature\":\"before=index-based;after=Seq Scan\"") && slowBody.contains("\"reproducible\":true"), slowBody);
+
+        assertEquals(404, send("GET", "/api/v1/replays/" + slowId, bob, null).statusCode());
+        assertFalse(send("GET", "/api/v1/replays", bob, null).body().contains(slowId), "another organisation must not see this replay");
+        assertEquals(400, send("POST", "/api/v1/replays", alice, "{\"scenario\":\"DROP_EVERYTHING\"}").statusCode());
+
+        // A replay must never run on a monitored target: registering the replay instance blocks replays.
+        assertEquals(201, send("POST", "/api/v1/instances", alice, "{\"name\":\"replaytarget\",\"host\":\"" + pgReplay.getHost()
+            + "\",\"port\":" + pgReplay.getMappedPort(5432) + ",\"database\":\"test\",\"username\":\"test\",\"password\":\"test\",\"sslmode\":\"disable\"}").statusCode());
+        assertEquals(422, send("POST", "/api/v1/replays", alice, "{\"scenario\":\"DEADLOCK\"}").statusCode());
 
         try (var conn = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
              var st = conn.createStatement()) {

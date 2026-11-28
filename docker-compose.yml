@@ -32,6 +32,26 @@ services:
       timeout: 3s
       retries: 10
 
+  # Throwaway instance for incident replays: no route to the internet (internal network), only the API can reach it,
+  # and its CPU, memory and process counts are capped. Never register it as a monitored database.
+  replay-db:
+    image: postgres:18
+    command: ["postgres", "-c", "max_connections=40"]
+    environment:
+      POSTGRES_PASSWORD: ${REPLAY_DB_PASSWORD:?set in .env}
+      REPLAY_PASSWORD: ${REPLAY_ROLE_PASSWORD:?set in .env}
+    volumes:
+      - ./database/seed/replay-init.sh:/docker-entrypoint-initdb.d/01-replay.sh:ro
+    networks: [replay]
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 200
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   api:
     build: ./apps/api
     depends_on:
@@ -43,6 +63,10 @@ services:
       DBF_JWT_SECRET: ${DBF_JWT_SECRET:?set in .env}
       DBF_ENCRYPTION_KEY: ${DBF_ENCRYPTION_KEY:?set in .env}
       DBF_ALLOW_PRIVATE_TARGETS: "true"   # dev only: lets the API reach target-db on the Docker network
+      DBF_REPLAY_URL: jdbc:postgresql://replay-db:5432/postgres
+      DBF_REPLAY_USER: replay
+      DBF_REPLAY_PASSWORD: ${REPLAY_ROLE_PASSWORD}
+    networks: [default, replay]
     ports:
       - "127.0.0.1:8080:8080"
     healthcheck:
@@ -61,6 +85,10 @@ services:
       api: { condition: service_healthy }
     ports:
       - "127.0.0.1:3000:3000"
+
+networks:
+  replay:
+    internal: true
 
 volumes:
   meta-data:

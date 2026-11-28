@@ -1,7 +1,7 @@
 # DBForensics
 
-Production database forensics for PostgreSQL. **Status: Phases 1 to 5** (foundation, live snapshot, evidence recorder, lock graphs, query performance). No replay,
-root-cause engine or AI exists yet; none of it is claimed.
+Production database forensics for PostgreSQL. **Status: Phases 1 to 6** (foundation, live snapshot, evidence recorder, lock graphs, query performance, replay). No root-cause
+engine or AI exists yet; none of it is claimed.
 
 Research motivation: *Where LLM Agents Get Stuck Debugging Databases: Access More Than Reasoning*
 (arXiv 2611.17304). Not independently verified or reproduced here.
@@ -28,9 +28,15 @@ superuser roles. Every instance query is scoped to the caller's organisation, re
   recorded (the caller sends only a queryid, never SQL). It does not run the statement, but planning can briefly take locks on the
   tables involved (bounded by `lock_timeout` 2 s and `statement_timeout` 5 s). Only the plan is stored, not the text.
 
+- **Replay** (Phase 6): three fixed scenarios (`LOCK_CHAIN`, `DEADLOCK`, `SLOW_QUERY`) rebuild the shape of an incident on synthetic data in a
+  throwaway database on a separate `replay-db` instance (no internet route, only the API can reach it, CPU, memory and processes capped).
+  A replay is always approximate, never exact: statements are not recorded, so only the lock topology, a deadlock, or a plan change is
+  reproduced. Each replay runs 1 to 3 times and is `reproducible` when every run gives the same structural signature; timings are shown,
+  never compared. A replay refuses to run if the replay instance is also registered as a monitored database.
+
 ## Run it
 ```
-cp .env.example .env     # fill every value; the file lists the openssl commands
+cp .env.example .env     # fill every value; the file lists the openssl commands (Phase 6 added REPLAY_DB_PASSWORD and REPLAY_ROLE_PASSWORD)
 (cd apps/web && npm install)   # once, to create package-lock.json, then commit it
 docker compose up --build
 ```
@@ -52,6 +58,8 @@ cd apps/api && mvn -B verify     # needs Java 25 and Docker (Testcontainers star
   visible; the counter shows that one happened, the server log (not read yet) holds the detail. Sessions are matched by pid only.
 - Query statistics are as good as the stored snapshots: each keeps the 50 statements with the most cumulative time, so a query that
   is only recently slow can be missing until it accumulates. A regression shows that time per call rose, not why.
+- Replay uses a throwaway database inside an isolated instance, not a container per replay (that needs control of the Docker daemon,
+  which is root on the host). A replay service with its own locked-down runtime belongs to the security phase. Replays run one at a time.
 - Not built yet: retention policy, redaction metadata, event types other than `snapshot`, incident auto-detection.
 
 ## Known gaps (do not deploy to production yet)
