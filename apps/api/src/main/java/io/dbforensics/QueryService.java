@@ -47,6 +47,33 @@ class QueryService {
             .param("i", instance).param("o", org).param("s", from).param("e", to).query(Integer.class).single();
     }
 
+    /**
+     * Per-query changes between a window and the window of equal length before it, for the root-cause rules. Null when the window
+     * holds no statement statistics at all, so "nothing to compare" is not mistaken for "nothing changed".
+     */
+    List<QueryStats.Change> windowChanges(UUID org, UUID instance, OffsetDateTime start, OffsetDateTime end) {
+        var currentSamples = samples(org, instance, start, end);
+        if (currentSamples.isEmpty()) return null;
+        OffsetDateTime baseStart = start.minus(Duration.between(start, end));
+        return QueryStats.compare(QueryStats.deltas(samples(org, instance, baseStart, start)), QueryStats.deltas(currentSamples));
+    }
+
+    /** Every stored plan of an instance captured up to a point in time, reduced to its shape: node types and relations, in plan order. */
+    List<RootCause.PlanCapture> planShapes(UUID org, UUID instance, OffsetDateTime until) {
+        record P(UUID id, OffsetDateTime observedAt, String queryId, String shape) {}
+        return db.sql("""
+            select e.id, e.observed_at, e.payload_json::jsonb ->> 'queryId' as query_id,
+                   string_agg(x.node ->> 'Node Type' || coalesce(' on ' || (x.node ->> 'Relation Name'), ''), ' > ' order by x.n) as shape
+            from evidence e
+            cross join lateral jsonb_path_query(e.payload_json::jsonb -> 'plan', 'strict $.** ? (exists(@."Node Type"))')
+                 with ordinality as x(node, n)
+            where e.instance_id = :i and e.org_id = :o and e.event_type = 'plan' and e.observed_at <= :u
+            group by e.id
+            order by e.observed_at desc limit 200""")
+            .param("i", instance).param("o", org).param("u", until).query(P.class).list().stream()
+            .map(p -> new RootCause.PlanCapture(p.id(), p.observedAt().toInstant(), p.queryId(), p.shape())).toList();
+    }
+
     /** The incident window against the window of equal length just before it; null when the incident is not in this organisation. */
     Map<String, Object> incidentQueries(UUID org, UUID incidentId) {
         record Win(UUID instanceId, OffsetDateTime windowStart, OffsetDateTime windowEnd) {}

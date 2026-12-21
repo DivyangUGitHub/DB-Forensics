@@ -3,7 +3,6 @@ package io.dbforensics;
 import java.sql.SQLException;
 import java.time.OffsetDateTime;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.http.HttpStatus;
@@ -28,9 +27,10 @@ class EvidenceController {
     private final JdbcClient db;
     private final Tenants tenants;
     private final Collector collector;
+    private final EvidenceService evidence;
 
-    EvidenceController(JdbcClient db, Tenants tenants, Collector collector) {
-        this.db = db; this.tenants = tenants; this.collector = collector;
+    EvidenceController(JdbcClient db, Tenants tenants, Collector collector, EvidenceService evidence) {
+        this.db = db; this.tenants = tenants; this.collector = collector; this.evidence = evidence;
     }
 
     @PostMapping("/instances/{id}/collectors/start")
@@ -77,33 +77,13 @@ class EvidenceController {
         return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(EvidenceChain.canonicalJson(m));
     }
 
-    /** Recomputes the whole chain. Detects edited, reordered or removed records (and a removed head), not a rewritten chain. */
-    // shortcut: loads the full chain into memory; page it, and add signed checkpoints, with retention work.
     @GetMapping("/instances/{id}/evidence/verify")
     Map<String, Object> verify(@PathVariable UUID id, Authentication a) {
-        UUID org = tenants.org(a);
-        List<Row> rows = db.sql("select " + COLS + " from evidence where instance_id = :i and org_id = :o order by seq")
-            .param("i", id).param("o", org).query(Row.class).list();
-
-        String prev = EvidenceChain.GENESIS;
-        long expectedSeq = 1;
+        var v = evidence.verify(tenants.org(a), id);
         var out = new LinkedHashMap<String, Object>();
-        for (Row r : rows) {
-            String problem = null;
-            if (r.seq() != expectedSeq) problem = "sequence gap: expected " + expectedSeq;
-            else if (!r.prevHash().equals(prev)) problem = "chain link does not match the previous record";
-            else if (!EvidenceChain.sha256Hex(r.payloadJson()).equals(r.payloadSha256())) problem = "payload does not match its checksum";
-            else if (!EvidenceChain.recordHash(prev, id.toString(), r.seq(), r.eventType(), r.observedAt().toInstant().toString(),
-                r.schemaVersion(), r.payloadSha256()).equals(r.hash())) problem = "record hash does not match its contents";
-            if (problem != null) {
-                out.put("ok", false); out.put("records", rows.size()); out.put("brokenAtSeq", r.seq()); out.put("problem", problem);
-                return out;
-            }
-            prev = r.hash();
-            expectedSeq++;
-        }
-        out.put("ok", true); out.put("records", rows.size());
-        out.put("headHash", rows.isEmpty() ? null : prev);
+        out.put("ok", v.ok()); out.put("records", v.records());
+        if (v.ok()) out.put("headHash", v.headHash());
+        else { out.put("brokenAtSeq", v.brokenAtSeq()); out.put("problem", v.problem()); }
         return out;
     }
 }

@@ -32,6 +32,17 @@ public final class EvidenceChain {
             sb.append("null");
         } else if (o instanceof RawJson r) {
             sb.append(r.json());
+        } else if (o instanceof Record r) {
+            // A record is written as an object of its components (in canonical key order, like a map).
+            var m = new java.util.LinkedHashMap<String, Object>();
+            for (var c : r.getClass().getRecordComponents()) {
+                try {
+                    m.put(c.getName(), c.getAccessor().invoke(r));
+                } catch (ReflectiveOperationException e) {
+                    throw new IllegalStateException("cannot read record component " + c.getName(), e);
+                }
+            }
+            write(sb, m);
         } else if (o instanceof Map<?, ?> m) {
             var keys = new TreeSet<String>();
             for (Object k : m.keySet()) keys.add(String.valueOf(k));

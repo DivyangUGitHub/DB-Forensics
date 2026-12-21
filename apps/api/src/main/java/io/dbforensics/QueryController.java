@@ -42,6 +42,10 @@ class QueryController {
         } catch (SQLException e) {
             if ("42P01".equals(e.getSQLState()))
                 throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "pg_stat_statements is not installed on the target");
+            if ("42501".equals(e.getSQLState()))
+                // EXPLAIN needs the same privileges as the statement itself: SELECT on every table it reads.
+                throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, "the monitoring role lacks privilege on a table this "
+                    + "query uses; planning needs SELECT on those tables (grant it read-only, never write access)");
             throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "planning failed (SQLSTATE " + e.getSQLState() + ")");
         }
     }

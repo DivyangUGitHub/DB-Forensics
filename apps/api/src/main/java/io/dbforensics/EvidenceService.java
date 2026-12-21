@@ -14,9 +14,36 @@ class EvidenceService {
 
     record Rec(UUID id, long seq, String hash) {}
 
+    record Verification(boolean ok, int records, String headHash, Long brokenAtSeq, String problem) {}
+
+    private record Link(long seq, String eventType, java.time.OffsetDateTime observedAt, int schemaVersion, String payloadJson,
+                        String payloadSha256, String prevHash, String hash) {}
+
     private final JdbcClient db;
 
     EvidenceService(JdbcClient db) { this.db = db; }
+
+    /** Recomputes an instance's whole chain. Detects edited, reordered or removed records (and a removed head), not a rewritten chain. */
+    // shortcut: loads the full chain into memory; page it, and add signed checkpoints, with retention work.
+    Verification verify(UUID org, UUID instance) {
+        List<Link> rows = db.sql("select seq, event_type, observed_at, schema_version, payload_json, payload_sha256, prev_hash, hash "
+                + "from evidence where instance_id = :i and org_id = :o order by seq")
+            .param("i", instance).param("o", org).query(Link.class).list();
+        String prev = EvidenceChain.GENESIS;
+        long expectedSeq = 1;
+        for (Link r : rows) {
+            String problem = null;
+            if (r.seq() != expectedSeq) problem = "sequence gap: expected " + expectedSeq;
+            else if (!r.prevHash().equals(prev)) problem = "chain link does not match the previous record";
+            else if (!EvidenceChain.sha256Hex(r.payloadJson()).equals(r.payloadSha256())) problem = "payload does not match its checksum";
+            else if (!EvidenceChain.recordHash(prev, instance.toString(), r.seq(), r.eventType(), r.observedAt().toInstant().toString(),
+                r.schemaVersion(), r.payloadSha256()).equals(r.hash())) problem = "record hash does not match its contents";
+            if (problem != null) return new Verification(false, rows.size(), null, r.seq(), problem);
+            prev = r.hash();
+            expectedSeq++;
+        }
+        return new Verification(true, rows.size(), rows.isEmpty() ? null : prev, null, null);
+    }
 
     /** observedAt must already be truncated to microseconds, the precision PostgreSQL stores. */
     @Transactional

@@ -46,6 +46,22 @@ type Replay = {
   id: string; incidentId: string | null; scenario: string; seed: number; status: string; exact: boolean;
   createdAt: string; finishedAt: string | null; error: string | null;
 };
+type Finding = {
+  rule: string; title: string; confidence: string; basis: string; statement: string; evidenceIds: string[]; evidenceOmitted: number;
+  firstSeen: string | null; lastSeen: string | null; alternatives: string[]; recommendations: string[]; limitations: string[];
+};
+type RcReport = {
+  sha256: string; sha256Ok: boolean;
+  report: {
+    reportId: string; generatedAt: string; incidentTitle: string; evidenceDigest: { snapshots: number; truncated: boolean; sha256: string };
+    report: {
+      engine: string; summary: string; findings: Finding[]; limitations: string[];
+      checks: { rule: string; outcome: string; reason: string }[];
+      coverage: { snapshots: number; maxGapSeconds: number | null; expectedIntervalSeconds: number };
+      integrity: { ok: boolean; records: number; brokenAtSeq: number | null; problem: string | null };
+    };
+  };
+};
 type Verify = { ok: boolean; records: number; headHash?: string | null; brokenAtSeq?: number; problem?: string };
 type Row = Record<string, string | number | null>;
 type Activity = { collectedAt: string; statementsNote?: string } & Record<string, Row[] | string | undefined>;
@@ -151,6 +167,7 @@ export default function Home() {
   const [plan, setPlan] = useState<{ queryId: string; text: string; summary: PlanSummary }>();
   const [replays, setReplays] = useState<Replay[]>([]);
   const [replayView, setReplayView] = useState<string>();
+  const [rc, setRc] = useState<RcReport>();
   const authForm = useRef<HTMLFormElement>(null);
 
   const guard = async (fn: () => Promise<void>) => {
@@ -233,6 +250,10 @@ export default function Home() {
       { method: 'POST', body: JSON.stringify({ queryId }) }, token);
     const summary = await call<PlanSummary>(`/evidence/${r.evidenceId}/plan-summary`, {}, token);
     setPlan({ queryId, text: r.normalizedText, summary });
+  });
+
+  const makeReport = (inc: Incident) => guard(async () => {
+    setRc(await call<RcReport>(`/incidents/${inc.id}/reports`, { method: 'POST' }, token));
   });
 
   const viewReplay = (r: Replay) => guard(async () => {
@@ -320,7 +341,7 @@ export default function Home() {
                     <td>{n.title}</td>
                     <td>{nameOf(n.instanceId)}</td>
                     <td>{new Date(n.windowStart).toLocaleString()} to {new Date(n.windowEnd).toLocaleString()}</td>
-                    <td><button onClick={() => showTimeline(n)}>Timeline</button> <button onClick={() => showGraph(n)}>Graph</button> <button onClick={() => showQueries(n)}>Queries</button></td>
+                    <td><button onClick={() => showTimeline(n)}>Timeline</button> <button onClick={() => showGraph(n)}>Graph</button> <button onClick={() => showQueries(n)}>Queries</button> <button onClick={() => makeReport(n)}>Report</button></td>
                   </tr>
                 ))}
               </tbody>
@@ -456,6 +477,38 @@ export default function Home() {
                 </div>
               )}
               <ul>{qrep.data.notes.map((n, i) => <li key={i}><small>{n}</small></li>)}</ul>
+            </section>
+          )}
+
+          {rc && (
+            <section>
+              <h3>Root-cause report: {rc.report.incidentTitle}</h3>
+              <p><small>
+                Engine {rc.report.report.engine}, generated {new Date(rc.report.generatedAt).toLocaleString()} from{' '}
+                {rc.report.evidenceDigest.snapshots} stored snapshots (digest <code>{rc.report.evidenceDigest.sha256.slice(0, 12)}</code>).
+                Report checksum {rc.sha256Ok ? 'verified' : 'DOES NOT MATCH'}. No AI was used: every finding comes from a fixed rule.
+              </small></p>
+              {!rc.report.report.integrity.ok && (
+                <p role="alert">Evidence chain broken at record #{rc.report.report.integrity.brokenAtSeq}: {rc.report.report.integrity.problem}</p>
+              )}
+              <p><strong>{rc.report.report.summary}</strong></p>
+              {rc.report.report.findings.map((f, i) => (
+                <div key={i}>
+                  <h4>{f.title} <small>({f.rule}; confidence {f.confidence}; {f.basis})</small></h4>
+                  <p>{f.statement}</p>
+                  <p><small>
+                    {f.firstSeen ? `Seen ${new Date(f.firstSeen).toLocaleTimeString()} to ${new Date(f.lastSeen ?? f.firstSeen).toLocaleTimeString()}. ` : ''}
+                    Evidence: {f.evidenceIds.map((e) => e.slice(0, 8)).join(', ') || 'none'}{f.evidenceOmitted ? ` and ${f.evidenceOmitted} more` : ''}
+                  </small></p>
+                  <ul>
+                    {f.recommendations.map((r, j) => <li key={`r${j}`}>Investigate: {r}</li>)}
+                    {f.alternatives.map((a, j) => <li key={`a${j}`}><small>Could also be: {a}</small></li>)}
+                    {f.limitations.map((l, j) => <li key={`l${j}`}><small>Limitation: {l}</small></li>)}
+                  </ul>
+                </div>
+              ))}
+              <Rows title="Every rule and its outcome" rows={rc.report.report.checks.map((c) => ({ rule: c.rule, outcome: c.outcome, reason: c.reason }))} />
+              <ul>{rc.report.report.limitations.map((l, i) => <li key={i}><small>{l}</small></li>)}</ul>
             </section>
           )}
 

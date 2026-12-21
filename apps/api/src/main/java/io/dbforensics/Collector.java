@@ -79,6 +79,12 @@ class Collector {
         out.put("database", rows(c, """
             select numbackends, xact_commit, xact_rollback, deadlocks, blks_read, blks_hit, temp_files, temp_bytes
             from pg_stat_database where datname = current_database()"""));
+        // Connection headroom for the whole server. Additive: older evidence lacks this section. current_setting needs no privilege.
+        out.put("connections", rows(c, """
+            select (select count(*) from pg_stat_activity where backend_type = 'client backend') as client_backends,
+                   current_setting('max_connections')::int as max_connections,
+                   current_setting('superuser_reserved_connections')::int
+                     + coalesce(nullif(current_setting('reserved_connections', true), '')::int, 0) as reserved_connections"""));
 
         if (rows(c, "select 1 from pg_extension where extname = 'pg_stat_statements'").isEmpty()) {
             out.put("statementsNote", "pg_stat_statements is not installed in this database");

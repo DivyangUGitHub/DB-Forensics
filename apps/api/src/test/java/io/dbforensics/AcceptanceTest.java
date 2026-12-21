@@ -154,6 +154,7 @@ class AcceptanceTest {
         var verifyOk = send("GET", "/api/v1/instances/" + monId + "/evidence/verify", alice, null);
         assertTrue(verifyOk.body().contains("\"ok\":true"), verifyOk.body());
 
+        String lockEvForReport = null; // reused by the Phase 7 report check
         // Phase 4: a real lock wait is captured, graphed and attributed to the right blocker.
         try (var lockA = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
              var lockB = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
@@ -184,6 +185,7 @@ class AcceptanceTest {
             var lockSnap = send("POST", "/api/v1/instances/" + monId + "/collect", alice, null);
             assertEquals(200, lockSnap.statusCode(), lockSnap.body());
             String lockEv = field(lockSnap.body(), "evidenceId");
+            lockEvForReport = lockEv;
             var lg = send("GET", "/api/v1/evidence/" + lockEv + "/lock-graph", alice, null);
             assertEquals(200, lg.statusCode(), lg.body());
             assertTrue(lg.body().contains("\"blockedTotal\":1"), lg.body());
@@ -218,6 +220,14 @@ class AcceptanceTest {
         assertTrue(qr.body().contains("\"top\":[") && qr.body().contains("\"changes\":["), qr.body());
         assertEquals(404, send("GET", "/api/v1/incidents/" + incId + "/queries", bob, null).statusCode());
 
+        // EXPLAIN needs SELECT on the tables involved; without it the API says so instead of failing as a gateway error.
+        var noPriv = send("POST", "/api/v1/instances/" + monId + "/plans", alice, "{\"queryId\":\"" + qid + "\"}");
+        assertEquals(422, noPriv.statusCode(), noPriv.body());
+        assertTrue(noPriv.body().contains("SELECT"), noPriv.body());
+        try (var admin = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
+             var st = admin.createStatement()) {
+            st.execute("grant select on lock_demo to mon");
+        }
         var plan = send("POST", "/api/v1/instances/" + monId + "/plans", alice, "{\"queryId\":\"" + qid + "\"}");
         assertEquals(201, plan.statusCode(), plan.body());
         assertTrue(plan.body().contains("lock_demo"), plan.body());          // shown to the caller now
@@ -264,6 +274,79 @@ class AcceptanceTest {
             + "\",\"port\":" + pgReplay.getMappedPort(5432) + ",\"database\":\"test\",\"username\":\"test\",\"password\":\"test\",\"sslmode\":\"disable\"}").statusCode());
         assertEquals(422, send("POST", "/api/v1/replays", alice, "{\"scenario\":\"DEADLOCK\"}").statusCode());
 
+        // Phase 7: a real deadlock on the monitored database, then a deterministic report built from stored evidence alone.
+        long deadlocksBefore;
+        try (var chk = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
+             var st = chk.createStatement()) {
+            st.execute("create table dl_demo(id int primary key, v int)");
+            st.execute("insert into dl_demo values (1, 0), (2, 0)");
+            try (var rs = st.executeQuery("select deadlocks from pg_stat_database where datname = current_database()")) {
+                rs.next();
+                deadlocksBefore = rs.getLong(1);
+            }
+        }
+        assertEquals(200, send("POST", "/api/v1/instances/" + monId + "/collect", alice, null).statusCode());
+        try (var a1 = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
+             var a2 = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword())) {
+            a1.setAutoCommit(false);
+            a2.setAutoCommit(false);
+            try (var s1 = a1.createStatement(); var s2 = a2.createStatement()) {
+                s1.execute("update dl_demo set v = 1 where id = 1");
+                s2.execute("update dl_demo set v = 1 where id = 2");
+                Thread t = new Thread(() -> {
+                    try (var s = a1.createStatement()) { s.execute("update dl_demo set v = 2 where id = 2"); }
+                    catch (Exception ignored) { /* one side is chosen as the deadlock victim */ }
+                });
+                t.start();
+                Thread.sleep(300);
+                try { s2.execute("update dl_demo set v = 2 where id = 1"); } catch (java.sql.SQLException ignored) { /* likewise */ }
+                t.join(10_000);
+            }
+            a1.rollback();
+            a2.rollback();
+        } // closing the sessions flushes their statistics, including the deadlock count
+        try (var chk = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
+             var st = chk.createStatement()) {
+            long now = deadlocksBefore, until = System.currentTimeMillis() + 15_000;
+            while (now == deadlocksBefore && System.currentTimeMillis() < until) {
+                Thread.sleep(250);
+                try (var rs = st.executeQuery("select deadlocks from pg_stat_database where datname = current_database()")) {
+                    rs.next();
+                    now = rs.getLong(1);
+                }
+            }
+            assertTrue(now > deadlocksBefore, "PostgreSQL should have counted the deadlock");
+        }
+        assertEquals(200, send("POST", "/api/v1/instances/" + monId + "/collect", alice, null).statusCode());
+
+        var rcInc = send("POST", "/api/v1/incidents", alice, "{\"instanceId\":\"" + monId + "\",\"title\":\"root cause test\",\"windowStart\":\""
+            + java.time.Instant.now().minusSeconds(3600) + "\",\"windowEnd\":\"" + java.time.Instant.now().plusSeconds(60) + "\"}");
+        assertEquals(201, rcInc.statusCode(), rcInc.body());
+        String rcIncId = field(rcInc.body(), "id");
+        var rep = send("POST", "/api/v1/incidents/" + rcIncId + "/reports", alice, null);
+        assertEquals(201, rep.statusCode(), rep.body());
+        String repBody = rep.body();
+        assertTrue(repBody.contains("\"sha256Ok\":true") && repBody.contains("\"engine\":\"rules/1\""), repBody);
+        assertTrue(repBody.contains("\"rule\":\"DEADLOCK\""), repBody);
+        assertTrue(repBody.contains("\"rule\":\"LOCK_CONTENTION\"") && repBody.contains(lockEvForReport), repBody);
+        assertTrue(repBody.contains("\"reason\":\"peak "), "connection headroom should now be evaluated: " + repBody);
+        assertTrue(repBody.contains("\"ok\":true,\"problem\":null"), repBody);
+        String reportId = field(repBody, "reportId");
+        var repList = send("GET", "/api/v1/incidents/" + rcIncId + "/reports", alice, null);
+        assertTrue(repList.statusCode() == 200 && repList.body().contains(reportId), repList.body());
+        var repGet = send("GET", "/api/v1/reports/" + reportId, alice, null);
+        assertTrue(repGet.statusCode() == 200 && repGet.body().contains("\"sha256Ok\":true"), repGet.body());
+        assertEquals(404, send("GET", "/api/v1/reports/" + reportId, bob, null).statusCode());
+        assertEquals(404, send("GET", "/api/v1/incidents/" + rcIncId + "/reports", bob, null).statusCode());
+        assertEquals(404, send("POST", "/api/v1/incidents/" + rcIncId + "/reports", bob, null).statusCode());
+
+        try (var conn = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
+             var st = conn.createStatement()) {
+            var immutable = org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
+                () -> st.execute("update reports set report_json = '{}'"));
+            assertTrue(immutable.getMessage().contains("immutable"), immutable.getMessage());
+        }
+
         try (var conn = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
              var st = conn.createStatement()) {
             // The trigger refuses edits...
@@ -277,6 +360,10 @@ class AcceptanceTest {
         }
         var verifyBad = send("GET", "/api/v1/instances/" + monId + "/evidence/verify", alice, null);
         assertTrue(verifyBad.body().contains("\"ok\":false") && verifyBad.body().contains("\"brokenAtSeq\":1"), verifyBad.body());
+        // A report built on a broken chain says so and lowers every finding.
+        var repBad = send("POST", "/api/v1/incidents/" + rcIncId + "/reports", alice, null);
+        assertEquals(201, repBad.statusCode(), repBad.body());
+        assertTrue(repBad.body().contains("EVIDENCE INTEGRITY FAILED") && !repBad.body().contains("\"confidence\":\"high\""), repBad.body());
 
         // Bob must not see or touch Alice's instance.
         assertEquals(404, send("GET", "/api/v1/instances/" + id, bob, null).statusCode());

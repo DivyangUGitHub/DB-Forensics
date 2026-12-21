@@ -1,7 +1,7 @@
 # DBForensics
 
-Production database forensics for PostgreSQL. **Status: Phases 1 to 6** (foundation, live snapshot, evidence recorder, lock graphs, query performance, replay). No root-cause
-engine or AI exists yet; none of it is claimed.
+Production database forensics for PostgreSQL. **Status: Phases 1 to 7** (foundation, live snapshot, evidence recorder, lock graphs, query performance, replay, deterministic
+root-cause reports). No AI exists yet; none of it is claimed.
 
 Research motivation: *Where LLM Agents Get Stuck Debugging Databases: Access More Than Reasoning*
 (arXiv 2611.17304). Not independently verified or reproduced here.
@@ -34,6 +34,18 @@ superuser roles. Every instance query is scoped to the caller's organisation, re
   reproduced. Each replay runs 1 to 3 times and is `reproducible` when every run gives the same structural signature; timings are shown,
   never compared. A replay refuses to run if the replay instance is also registered as a monitored database.
 
+- **Root-cause reports** (Phase 7): **Report** on an incident runs fixed rules over its stored evidence (the monitored database is
+  not contacted) and stores the result, canonical JSON plus SHA-256, in an immutable `reports` table. Rules: `DEADLOCK`,
+  `LONG_TRANSACTION_BLOCKING`, `CONNECTION_SATURATION`, `LOCK_CONTENTION`, `QUERY_REGRESSION`, `PLAN_CHANGE`, `LONG_TRANSACTION`
+  (`apps/api/.../RootCause.java`, thresholds named at the top). Every finding carries a confidence (high/medium/low), a basis
+  (`observed` or `inferred`), the evidence ids it rests on, first and last time seen, alternative explanations, what to investigate
+  next and its limitations. Every rule also reports `matched`, `not matched` or `not evaluated` with a reason, so a missing finding
+  is never read as "all clear". If the evidence chain fails verification, every finding is lowered to `low` and the report says so.
+  An evidence digest pins which snapshots a report used: the same digest and engine version give the same findings.
+  API: `POST/GET /api/v1/incidents/{id}/reports`, `GET /api/v1/reports/{id}` (re-checks the checksum on read).
+  Snapshots now also record server connection headroom (`connections` section); older snapshots lack it, so saturation reads
+  "not evaluated" for them.
+
 ## Run it
 ```
 cp .env.example .env     # fill every value; the file lists the openssl commands (Phase 6 added REPLAY_DB_PASSWORD and REPLAY_ROLE_PASSWORD)
@@ -48,6 +60,13 @@ Health: http://localhost:8080/actuator/health
 ```
 cd apps/api && mvn -B verify     # needs Java 25 and Docker (Testcontainers starts postgres:18)
 ```
+Without a local Java 25 / Maven (from `apps/api`, Docker Desktop):
+```
+docker run --rm -v "$PWD:/src" -v m2cache:/root/.m2 -v /var/run/docker.sock:/var/run/docker.sock \
+  -e TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal -w /src maven:3.9-eclipse-temurin-25 mvn -B verify
+```
+**Capture plan** needs the monitoring role to have `SELECT` on the tables a query reads (EXPLAIN checks the same privileges as the
+statement). Grant read-only access only; without it the API answers 422 and says so.
 
 ## Evidence limits
 - The chain detects edited, reordered, removed or truncated-from-the-start records. It does not stop someone with full
@@ -60,6 +79,9 @@ cd apps/api && mvn -B verify     # needs Java 25 and Docker (Testcontainers star
   is only recently slow can be missing until it accumulates. A regression shows that time per call rose, not why.
 - Replay uses a throwaway database inside an isolated instance, not a container per replay (that needs control of the Docker daemon,
   which is root on the host). A replay service with its own locked-down runtime belongs to the security phase. Replays run one at a time.
+- Root-cause rules are thresholds chosen by judgement (60 s blocker, 300 s transaction, 90 % connections, 2x query time), not
+  tuned or validated on production incidents. They have not been evaluated for precision or recall. Server logs are not read, so
+  the statements behind a deadlock are not named.
 - Not built yet: retention policy, redaction metadata, event types other than `snapshot`, incident auto-detection.
 
 ## Known gaps (do not deploy to production yet)
