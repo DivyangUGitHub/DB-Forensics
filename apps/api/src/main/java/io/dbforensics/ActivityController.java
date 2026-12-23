@@ -22,6 +22,7 @@ class ActivityController {
     }
 
     /** Live look, nothing is stored. */
+    @Policy.Requires("evidence.read")
     @GetMapping("/{id}/activity")
     Map<String, Object> activity(@PathVariable UUID id, Authentication a) {
         UUID org = tenants.org(a);

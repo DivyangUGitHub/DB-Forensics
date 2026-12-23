@@ -1,0 +1,35 @@
+# Mutual TLS between the API and the metadata database. Local development; certificates from scripts/dev-certs.sh.
+#   ./scripts/dev-certs.sh certs
+#   docker compose -f docker-compose.yml -f docker-compose.tls.yml up -d --build
+# meta-db then accepts only TLS connections that present a client certificate signed by the CA, with the
+# certificate CN as the database user (no password). The API verifies the server certificate and host name, and
+# refuses to start if its database URL does not (DBF_REQUIRE_DB_TLS).
+services:
+  meta-db:
+    entrypoint: ["bash", "-c"]
+    command:
+      - >-
+        install -o postgres -g postgres -m 0600 /certs/server.key /var/lib/postgresql/server.key &&
+        printf 'local all all trust\nhostssl all all all cert\n' > /var/lib/postgresql/pg_hba_tls.conf &&
+        chown postgres:postgres /var/lib/postgresql/pg_hba_tls.conf &&
+        exec docker-entrypoint.sh postgres -c ssl=on -c ssl_min_protocol_version=TLSv1.2
+        -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/var/lib/postgresql/server.key
+        -c ssl_ca_file=/certs/ca.crt -c hba_file=/var/lib/postgresql/pg_hba_tls.conf
+    volumes:
+      - ./certs/ca.crt:/certs/ca.crt:ro
+      - ./certs/server.crt:/certs/server.crt:ro
+      - ./certs/server.key:/certs/server.key:ro
+
+  api:
+    # The driver refuses a client key that others can read; bind mounts from Windows/macOS hosts show as 0777,
+    # so the key is copied to a private file owned by the app user before the JVM starts.
+    entrypoint: ["sh", "-c", "install -m 0600 /certs/client.pk8 /tmp/client.pk8 && exec java -jar /app/api.jar"]
+    environment:
+      DB_URL: >-
+        jdbc:postgresql://meta-db:5432/dbforensics?sslmode=verify-full&sslrootcert=/certs/ca.crt&sslcert=/certs/client.crt&sslkey=/tmp/client.pk8
+      DB_PASSWORD: ""   # certificate authentication: no database password is used
+      DBF_REQUIRE_DB_TLS: "true"
+    volumes:
+      - ./certs/ca.crt:/certs/ca.crt:ro
+      - ./certs/client.crt:/certs/client.crt:ro
+      - ./certs/client.pk8:/certs/client.pk8:ro

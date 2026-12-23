@@ -27,6 +27,7 @@ class ReplayController {
     ReplayController(ReplayService service, Tenants tenants) { this.service = service; this.tenants = tenants; }
 
     /** Queues a replay and returns at once; poll GET /replays/{id}. */
+    @Policy.Requires("replay.run")
     @PostMapping
     @ResponseStatus(HttpStatus.ACCEPTED)
     Map<String, Object> start(@Valid @RequestBody NewReplay b, Authentication a) {
@@ -35,8 +36,12 @@ class ReplayController {
         return Map.of("id", id, "status", "queued");
     }
 
+    @Policy.Requires("replay.read")
+
     @GetMapping
     List<ReplayService.Row> list(Authentication a) { return service.list(tenants.org(a)); }
+
+    @Policy.Requires("replay.read")
 
     @GetMapping("/{id}")
     ResponseEntity<String> get(@PathVariable UUID id, Authentication a) {

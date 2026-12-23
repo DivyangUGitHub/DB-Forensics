@@ -68,6 +68,11 @@ services:
       DBF_REPLAY_PASSWORD: ${REPLAY_ROLE_PASSWORD}
       DBF_AI_PROVIDER: ${DBF_AI_PROVIDER:-none}   # "anthropic" to enable the AI copilot (paid API)
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      # Phase 9. Rotation: put the old value in *_PREVIOUS and a new one in the main variable, then restart.
+      DBF_JWT_SECRET_PREVIOUS: ${DBF_JWT_SECRET_PREVIOUS:-}
+      DBF_ENCRYPTION_KEYS_PREVIOUS: ${DBF_ENCRYPTION_KEYS_PREVIOUS:-}
+      DBF_POLICY_ENGINE: ${DBF_POLICY_ENGINE:-builtin}   # "opa" needs: docker compose --profile opa up
+      DBF_OPA_URL: http://opa:8181
     networks: [default, replay]
     ports:
       - "127.0.0.1:8080:8080"
@@ -77,6 +82,15 @@ services:
       timeout: 3s
       retries: 12
       start_period: 30s
+
+  # Optional policy engine (DBF_POLICY_ENGINE=opa). Same policy files the API's built-in engine reads. Not published
+  # on the host: only the API can reach it.
+  opa:
+    image: openpolicyagent/opa:1.23.3
+    profiles: ["opa"]
+    command: ["run", "--server", "--addr=0.0.0.0:8181", "--log-level=error", "/policy/authz.rego", "/policy/data.json"]
+    volumes:
+      - ./apps/api/src/main/resources/policy:/policy:ro
 
   web:
     build:

@@ -19,12 +19,16 @@ class ReportController {
 
     ReportController(ReportService service, Tenants tenants) { this.service = service; this.tenants = tenants; }
 
+    @Policy.Requires("report.create")
+
     @PostMapping("/incidents/{id}/reports")
     ResponseEntity<String> generate(@PathVariable UUID id, Authentication a) {
         var r = service.generate(tenants.org(a), UUID.fromString(a.getName()), id);
         if (r == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
         return body(HttpStatus.CREATED, r);
     }
+
+    @Policy.Requires("report.read")
 
     @GetMapping("/incidents/{id}/reports")
     List<ReportService.Summary> list(@PathVariable UUID id, Authentication a) {
@@ -34,6 +38,7 @@ class ReportController {
     }
 
     /** The stored report, exactly as hashed, with its checksum re-verified on every read. */
+    @Policy.Requires("report.read")
     @GetMapping("/reports/{id}")
     ResponseEntity<String> get(@PathVariable UUID id, Authentication a) {
         var r = service.get(tenants.org(a), id);

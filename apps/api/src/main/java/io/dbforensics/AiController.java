@@ -26,8 +26,12 @@ class AiController {
 
     AiController(AiService service, Tenants tenants) { this.service = service; this.tenants = tenants; }
 
+    @Policy.Requires("ai.read")
+
     @GetMapping("/status")
     Map<String, Object> status() { return service.status(); }
+
+    @Policy.Requires("ai.investigate")
 
     @PostMapping("/incidents/{id}/investigate")
     @ResponseStatus(HttpStatus.ACCEPTED)
@@ -36,18 +40,25 @@ class AiController {
         return Map.of("id", inv, "status", "queued");
     }
 
+    @Policy.Requires("ai.read")
+
     @GetMapping("/incidents/{id}/investigations")
     List<AiService.Row> list(@PathVariable UUID id, Authentication a) { return service.list(tenants.org(a), id); }
+
+    @Policy.Requires("ai.read")
 
     @GetMapping("/investigations/{id}")
     ResponseEntity<String> get(@PathVariable UUID id, Authentication a) {
         return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(service.detail(tenants.org(a), id));
     }
 
+    @Policy.Requires("ai.read")
+
     @GetMapping("/investigations/{id}/audit")
     List<AiService.AuditRow> audit(@PathVariable UUID id, Authentication a) { return service.audit(tenants.org(a), id); }
 
     /** A human decision on one suggested SQL statement. Recording "approved" executes nothing. */
+    @Policy.Requires("ai.sql.decide")
     @PostMapping("/investigations/{id}/sql/{index}/decision")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void decide(@PathVariable UUID id, @PathVariable @Min(0) @Max(4) int index, @Valid @RequestBody DecisionReq b, Authentication a) {

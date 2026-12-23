@@ -33,9 +33,13 @@ class EvidenceController {
         this.db = db; this.tenants = tenants; this.collector = collector; this.evidence = evidence;
     }
 
+    @Policy.Requires("collector.control")
+
     @PostMapping("/instances/{id}/collectors/start")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     void start(@PathVariable UUID id, Authentication a) { setCollecting(id, a, true); }
+
+    @Policy.Requires("collector.control")
 
     @PostMapping("/instances/{id}/collectors/stop")
     @ResponseStatus(HttpStatus.NO_CONTENT)
@@ -48,6 +52,7 @@ class EvidenceController {
     }
 
     /** One snapshot, appended to the evidence chain right now. */
+    @Policy.Requires("collector.control")
     @PostMapping("/instances/{id}/collect")
     CollectResult collect(@PathVariable UUID id, Authentication a) {
         UUID org = tenants.org(a);
@@ -62,6 +67,7 @@ class EvidenceController {
     }
 
     /** One evidence record with its full payload. The payload is returned exactly as stored and hashed. */
+    @Policy.Requires("evidence.read")
     @GetMapping("/evidence/{id}")
     ResponseEntity<String> evidence(@PathVariable UUID id, Authentication a) {
         Row r = db.sql("select " + COLS + " from evidence where id = :i and org_id = :o")
@@ -76,6 +82,8 @@ class EvidenceController {
         m.put("payload", new EvidenceChain.RawJson(r.payloadJson()));
         return ResponseEntity.ok().contentType(MediaType.APPLICATION_JSON).body(EvidenceChain.canonicalJson(m));
     }
+
+    @Policy.Requires("evidence.read")
 
     @GetMapping("/instances/{id}/evidence/verify")
     Map<String, Object> verify(@PathVariable UUID id, Authentication a) {

@@ -1,0 +1,24 @@
+{
+  "roles": {
+    "ORGANISATION_ADMIN": [
+      "org.read", "members.read", "members.manage", "service_accounts.read", "service_accounts.manage", "security.read",
+      "instance.read", "instance.write", "instance.test", "collector.control", "evidence.read",
+      "incident.read", "incident.write", "report.read", "report.create", "query.read", "plan.capture",
+      "replay.read", "replay.run", "ai.read", "ai.investigate", "ai.sql.decide"
+    ],
+    "INVESTIGATOR": [
+      "org.read", "instance.read", "instance.test", "collector.control", "evidence.read",
+      "incident.read", "incident.write", "report.read", "report.create", "query.read", "plan.capture",
+      "replay.read", "replay.run", "ai.read", "ai.investigate", "ai.sql.decide"
+    ],
+    "VIEWER": [
+      "org.read", "instance.read", "evidence.read", "incident.read", "report.read", "query.read", "replay.read", "ai.read"
+    ],
+    "AUDITOR": [
+      "org.read", "members.read", "service_accounts.read", "security.read",
+      "instance.read", "evidence.read", "incident.read", "report.read", "query.read", "replay.read", "ai.read"
+    ]
+  },
+  "no_org_actions": ["org.read", "org.create"],
+  "human_only": ["org.create", "members.manage", "service_accounts.manage", "ai.sql.decide"]
+}

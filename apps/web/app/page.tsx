@@ -1,8 +1,10 @@
 'use client';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import SecurityPanel from './SecurityPanel';
+import type { Api } from './SecurityPanel';
 
-type Org = { id: string; name: string };
+type Org = { id: string; name: string; role: string };
 type Instance = {
   id: string; name: string; host: string; port: number; database: string; username: string; sslmode: string;
   lastTestOk: boolean | null; lastTestAt: string | null; lastTestMessage: string | null;
@@ -189,10 +191,11 @@ export default function Home() {
   const [aiView, setAiView] = useState<{ title: string; detail: AiDetail; audit?: AiAudit[] }>();
   const authForm = useRef<HTMLFormElement>(null);
 
-  const guard = async (fn: () => Promise<void>) => {
+  const guard = useCallback(async (fn: () => Promise<void>) => {
     setError(undefined);
     try { await fn(); } catch (e) { setError((e as Error).message); }
-  };
+  }, []);
+  const api = useCallback(<T,>(path: string, init?: RequestInit) => call<T>(path, init ?? {}, token), [token]) as Api;
 
   const load = useCallback((t: string) => guard(async () => {
     const o = await call<Org[]>('/organisations', {}, t);
@@ -201,9 +204,9 @@ export default function Home() {
       setInstances(await call<Instance[]>('/instances', {}, t));
       setIncidents(await call<Incident[]>('/incidents', {}, t));
       setReplays(await call<Replay[]>('/replays', {}, t));
+      setAi(await call<AiStatus>('/ai/status', {}, t)); // needs membership, like everything but organisation setup
     }
-    setAi(await call<AiStatus>('/ai/status', {}, t));
-  }), []);
+  }), [guard]);
 
   useEffect(() => { if (token) load(token); }, [token, load]);
 
@@ -314,6 +317,9 @@ export default function Home() {
 
   const nameOf = (id: string) => instances.find((i) => i.id === id)?.name ?? id;
 
+  const role = orgs?.[0]?.role;
+  const canWrite = role === 'ORGANISATION_ADMIN' || role === 'INVESTIGATOR';
+
   return (
     <main>
       <h1>DBForensics</h1>
@@ -340,6 +346,7 @@ export default function Home() {
 
       {token && orgs && orgs.length > 0 && (
         <>
+          <p>Your role in {orgs[0].name}: <strong>{orgs[0].role}</strong></p>
           <h2>{orgs[0].name}: database instances</h2>
           {instances.length === 0 ? <p>No instances registered yet.</p> : (
             <table cellPadding={6}>
@@ -649,7 +656,7 @@ export default function Home() {
               </tbody>
             </table>
           )}
-          <form onSubmit={submit('/replays', (f) => ({
+          {canWrite && <form onSubmit={submit('/replays', (f) => ({
             scenario: f.scenario,
             seed: f.seed ? Number(f.seed) : null,
             depth: f.depth ? Number(f.depth) : null,
@@ -671,10 +678,10 @@ export default function Home() {
             </select>{' '}
             <button type="submit">Start</button>
             <p><small>Depth applies to LOCK_CHAIN; with an incident and no depth, the incident's longest blocking chain is used. Runs repeat the scenario to check it reproduces.</small></p>
-          </form>
+          </form>}
           {replayView && <pre style={{ whiteSpace: 'pre-wrap' }}>{replayView}</pre>}
 
-          <form onSubmit={submit('/instances', (f) => ({ ...f, port: Number(f.port) }))}>
+          {role === 'ORGANISATION_ADMIN' && <form onSubmit={submit('/instances', (f) => ({ ...f, port: Number(f.port) }))}>
             <h3>Register an instance</h3>
             <p>Use a least-privilege monitoring role. Superuser roles are refused.</p>
             <p>
@@ -695,7 +702,11 @@ export default function Home() {
               </label>{' '}
               <button type="submit">Register</button>
             </p>
-          </form>
+          </form>}
+
+          {(role === 'ORGANISATION_ADMIN' || role === 'AUDITOR') && (
+            <SecurityPanel api={api} guard={guard} canManage={role === 'ORGANISATION_ADMIN'} />
+          )}
         </>
       )}
     </main>

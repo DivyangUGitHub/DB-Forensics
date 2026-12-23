@@ -18,12 +18,16 @@ class LockGraphController {
 
     LockGraphController(LockGraphService service, Tenants tenants) { this.service = service; this.tenants = tenants; }
 
+    @Policy.Requires("evidence.read")
+
     @GetMapping("/evidence/{id}/lock-graph")
     Map<String, Object> lockGraph(@PathVariable UUID id, Authentication a) {
         var g = service.graph(tenants.org(a), id);
         if (g == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
         return g;
     }
+
+    @Policy.Requires("incident.read")
 
     @GetMapping("/incidents/{id}/dependency-graph")
     Map<String, Object> dependencyGraph(@PathVariable UUID id, Authentication a) {

@@ -37,6 +37,8 @@ class IncidentController {
 
     IncidentController(JdbcClient db, Tenants tenants) { this.db = db; this.tenants = tenants; }
 
+    @Policy.Requires("incident.write")
+
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     Incident create(@Valid @RequestBody NewIncident b, Authentication a) {
@@ -55,11 +57,15 @@ class IncidentController {
             .param("u", UUID.fromString(a.getName())).query(Incident.class).single();
     }
 
+    @Policy.Requires("incident.read")
+
     @GetMapping
     List<Incident> list(Authentication a) {
         return db.sql("select " + COLS + " from incidents where org_id = :o order by created_at desc limit 50")
             .param("o", tenants.org(a)).query(Incident.class).list();
     }
+
+    @Policy.Requires("incident.read")
 
     @GetMapping("/{id}/timeline")
     List<Point> timeline(@PathVariable UUID id, Authentication a) {

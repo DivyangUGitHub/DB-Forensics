@@ -1,0 +1,75 @@
+# DBForensics security
+
+What the deployment promises, how each promise is enforced, and the test that checks it. Run every test with
+`mvn -B verify` in `apps/api` (see the README for the Docker command). A requirement with no automated test says so.
+
+## Stated requirements
+
+| # | Requirement | Enforced by | Checked by |
+|---|---|---|---|
+| S1 | Every API call except sign-in needs a valid token signed by the deployment. | Spring resource server (HS256), `Config` | `AcceptanceTest` (401 without a token), `SecurityAcceptanceTest` (token signed with an unknown secret is 401) |
+| S2 | Every API handler declares the action it needs; an undeclared handler is refused. | `Authorization` interceptor, `@Policy.Requires` | `SecurityAcceptanceTest.everyHandlerDeclaresAKnownAction` |
+| S3 | Roles grant only their listed actions: viewers cannot write, investigators cannot manage people or instances, auditors read security data but change nothing. | `policy/data.json`, `Policy.Builtin` / OPA | `PolicyTest`, Rego tests in `authz_test.rego` (16), `SecurityAcceptanceTest` (HTTP 403 for each role) |
+| S4 | The built-in engine and OPA make the same decision for every role, kind and action; an unreachable OPA denies. | `Policy.Opa` fails closed | `OpaPolicyTest` (all ~500 combinations; OPA 1.23.3 in Testcontainers), and the whole `SecurityAcceptanceTest` runs with OPA as the live engine |
+| S5 | One organisation cannot see or change another's data. | `org_id` in every query (`Tenants`) | `AcceptanceTest` (404 across organisations for each resource type) |
+| S6 | Role changes, removals, disabled accounts and revoked service keys apply on the next request. | `Tenants` reads the caller from the database per request | `SecurityAcceptanceTest` (removed member 403; revoked key 401; disabled account 401) |
+| S7 | An organisation always keeps an administrator. | `MemberController.requireAnotherAdmin` (row locks) | `SecurityAcceptanceTest` (409 on demoting or removing the last admin) |
+| S8 | Service accounts are never administrators and cannot approve AI-suggested SQL or manage people. | DB constraint `users_service_not_admin`; `human_only` in policy | `PolicyTest`, `SecurityAcceptanceTest` (400 for admin role; 403 on SQL decision) |
+| S9 | Service-account keys are shown once, stored only as SHA-256, expire, and can be rotated (two live keys) and revoked. | `ServiceAccountController`, `AuthController.exchange` | `SecurityAcceptanceTest` (key absent from list and database; third key 409; revoked key refused) |
+| S10 | Five failed logins for one email lock it for 15 minutes, even with the right password. | `AuthController.login` | `SecurityAcceptanceTest` (429 with `Retry-After: 900`) |
+| S11 | Security-relevant actions are recorded in a per-organisation hash chain that cannot be edited through the database user's normal path, and edits made around the trigger are detected. | `SecurityLog`, trigger `security_events_append_only` | `SecurityAcceptanceTest` (expected event kinds present, no secrets in the log, delete refused, edit detected at the right sequence number, chain verifies again when restored) |
+| S12 | Repeated refusals for one caller raise an alert. | `SecurityLog.denied` (10 in 5 minutes) | `SecurityAcceptanceTest` (`SECURITY_ALERT` present) |
+| S13 | Stored target passwords are encrypted (AES-256-GCM) under a key ring; rotating the key re-encrypts every row and old values stay readable until then. | `CredentialCipher`, `SecretRotation` | `CredentialCipherTest` (6), `SecurityAcceptanceTest` (row under old key re-encrypted; collection still works) |
+| S14 | During a JWT secret rotation, tokens signed with the previous secret keep working until they expire. | `Config.jwtDecoder` | `SecurityAcceptanceTest` |
+| S15 | The metadata database connection can require mutual TLS: certificate-only authentication, server certificate and host name verified, unencrypted and certificate-less connections refused. | `docker-compose.tls.yml`; `DBF_REQUIRE_DB_TLS` start check | `TlsTest` (5 cases against PostgreSQL 18), `PolicyTest.metadataDbTlsCheckAcceptsOnlyVerifiedModes` |
+| S16 | A backup restores to an identical database whose evidence and security chains verify and whose append-only triggers still hold. | `scripts/backup.sh`, `scripts/restore-check.sh` | `SecurityAcceptanceTest.backupAndRestore` (pg_dump/pg_restore, every table compared row for row) |
+| S17 | Secrets never leave the API: no password, key or token appears in responses or the security log. | Response records omit them; events store prefixes only | `AcceptanceTest`, `SecurityAcceptanceTest` |
+| S18 | The AI copilot never receives credentials or execution tools (Phase 8). | `Copilot`, `SqlReview` | `CopilotTest`, `AcceptanceTest` (hijacked-model run) |
+
+Checked by hand on 2026-12-23 against the local compose stack (not automated):
+- `docker-compose.tls.yml`: the API connected with 10 pooled sessions, all TLSv1.3 with client DN `/CN=dbf`. `psql` without a
+  client certificate and over plain TCP were both refused by the server.
+- `DBF_POLICY_ENGINE=opa` with `--profile opa`: `/security/status` reported `opa`; with the OPA container stopped every
+  request was refused (403).
+- `scripts/backup.sh` then `scripts/restore-check.sh` on the development database: every table matched.
+
+## Roles
+
+| Action | ADMIN | INVESTIGATOR | VIEWER | AUDITOR |
+|---|---|---|---|---|
+| Read instances, evidence, incidents, reports, queries, replays, AI results | yes | yes | yes | yes |
+| Test connections, collect evidence, open incidents, reports, capture plans, replays, AI investigations | yes | yes | no | no |
+| Approve or reject AI-suggested SQL (people only) | yes | yes | no | no |
+| Register instances, rotate their credentials | yes | no | no | no |
+| Read members, service accounts, security log and status | yes | no | no | yes |
+| Manage members and service accounts (people only) | yes | no | no | no |
+
+The source of truth is `apps/api/src/main/resources/policy/data.json`.
+
+## Operations
+
+- **Rotate the credential encryption key**: generate a key (`openssl rand -base64 32`), set `DBF_ENCRYPTION_KEYS_PREVIOUS` to the
+  current `DBF_ENCRYPTION_KEY`, set `DBF_ENCRYPTION_KEY` to the new one, restart the API. Check that `credentialsOnOlderKeys` in
+  `GET /api/v1/security/status` is 0 (a `CREDENTIAL_KEY_ROTATED` event is logged per organisation), then clear the previous key.
+  Backups taken before the rotation need the old key to read their credentials.
+- **Rotate the JWT secret**: set `DBF_JWT_SECRET_PREVIOUS` to the current value and `DBF_JWT_SECRET` to a new one (32+ bytes),
+  restart, and clear the previous value after 15 minutes (token lifetime).
+- **Rotate a service-account key**: create a second key, deploy it to the workload, revoke the first.
+- **Respond to a `SECURITY_ALERT`**: the event names the actor; check their recent `ACCESS_DENIED` events, then change their role,
+  remove them or revoke their key. Ship the `dbforensics.security` log category to your SIEM for alerting outside the app.
+- **Backups**: `scripts/backup.sh` writes `backups/*.dump` and a SHA-256. Run `scripts/restore-check.sh <dump>` regularly; it
+  restores into a scratch database and compares. Store the encryption key apart from the backups.
+
+## Known limits
+
+- The hash chains detect edits made around the database trigger by someone who cannot also recompute the chain. A database
+  superuser can rewrite a chain consistently; signed or externally anchored checkpoints are not built. Removal of the newest
+  events is not detectable from the chain alone.
+- The security event is written in its own transaction just before the change it describes commits; if that commit then fails,
+  the log records an action that did not happen.
+- Lockout is per email (an attacker can lock someone out for 15 minutes); there is no per-IP limit because requests reach the API
+  through the web proxy.
+- No MFA, SSO, refresh tokens, KMS, or OIDC federation for workloads. TLS is only on the API to metadata database connection;
+  put TLS termination in front of the web app and inside the cluster (see the Phase 10 deployment guide).
+- Row-level security in PostgreSQL is not enabled; tenant isolation relies on the application queries tested above.
+- No external penetration test or dependency vulnerability scan has been run as part of this work.

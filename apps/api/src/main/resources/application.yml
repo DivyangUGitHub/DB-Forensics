@@ -16,7 +16,9 @@ server:
   error.include-stacktrace: never
 dbf:
   jwt-secret: ${DBF_JWT_SECRET}
+  jwt-secret-previous: ${DBF_JWT_SECRET_PREVIOUS:}            # rotation overlap; remove once old tokens expired
   encryption-key: ${DBF_ENCRYPTION_KEY}
+  encryption-keys-previous: ${DBF_ENCRYPTION_KEYS_PREVIOUS:}  # comma-separated; rows are re-encrypted at startup
   allow-private-targets: ${DBF_ALLOW_PRIVATE_TARGETS:false}
   replay:
     url: ${DBF_REPLAY_URL:}
@@ -27,3 +29,9 @@ dbf:
     provider: ${DBF_AI_PROVIDER:none}
     model: ${DBF_AI_MODEL:claude-opus-5-5}
     effort: ${DBF_AI_EFFORT:high}
+  # Authorisation engine: 'builtin' (default) or 'opa' (ask an OPA server loaded with policy/authz.rego + data.json).
+  policy:
+    engine: ${DBF_POLICY_ENGINE:builtin}
+    opa-url: ${DBF_OPA_URL:}
+  security:
+    require-db-tls: ${DBF_REQUIRE_DB_TLS:false}

@@ -21,12 +21,16 @@ class QueryController {
 
     QueryController(QueryService service, Tenants tenants) { this.service = service; this.tenants = tenants; }
 
+    @Policy.Requires("query.read")
+
     @GetMapping("/incidents/{id}/queries")
     Map<String, Object> queries(@PathVariable UUID id, Authentication a) {
         var r = service.incidentQueries(tenants.org(a), id);
         if (r == null) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
         return r;
     }
+
+    @Policy.Requires("plan.capture")
 
     @PostMapping("/instances/{id}/plans")
     @ResponseStatus(HttpStatus.CREATED)
@@ -49,6 +53,8 @@ class QueryController {
             throw new ResponseStatusException(HttpStatus.BAD_GATEWAY, "planning failed (SQLSTATE " + e.getSQLState() + ")");
         }
     }
+
+    @Policy.Requires("query.read")
 
     @GetMapping("/evidence/{id}/plan-summary")
     Map<String, Object> planSummary(@PathVariable UUID id, Authentication a) {

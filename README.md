@@ -64,6 +64,23 @@ superuser roles. Every instance query is scoped to the caller's organisation, re
   incident's evidence (metrics, lock graphs, queryids, plans; no query text or credentials) to Anthropic. Server-side refusal
   fallbacks are switched on. Decision record: the copilot lives in the Java API (not a separate Python service) so it reuses the
   existing tenant checks, evidence chain and audit tables instead of a second service with its own database access.
+- **Enterprise security** (Phase 9; requirements, threat notes and the test for each claim in [docs/security.md](docs/security.md)):
+  - Roles per organisation: `ORGANISATION_ADMIN`, `INVESTIGATOR`, `VIEWER`, `AUDITOR`. Every API handler declares the action it needs
+    (`@Policy.Requires`); a handler without one is refused. Admins add registered people, change roles and remove members; the
+    last admin cannot be removed. Role and membership are read from the database on every request, so changes apply at once.
+  - Policy: `policy/authz.rego` + `policy/data.json` (in `apps/api/src/main/resources`). The built-in engine applies the same table;
+    `DBF_POLICY_ENGINE=opa` asks an OPA server instead (`docker compose --profile opa up`). Both fail closed.
+  - Service accounts (workload identity): non-admin identities whose keys (shown once, stored as SHA-256, expiring, at most two live
+    for rotation) are exchanged at `POST /api/v1/auth/token` for 15-minute tokens bound to the key. Revoking a key ends its tokens
+    on the next request. Approving AI-suggested SQL and managing people are person-only actions.
+  - Secret rotation: credential encryption key ring (`DBF_ENCRYPTION_KEYS_PREVIOUS`; rows are re-encrypted at startup), JWT secret
+    overlap (`DBF_JWT_SECRET_PREVIOUS`), and `POST /api/v1/instances/{id}/credentials` for target passwords.
+  - Security log: logins, lockouts, refusals, membership, keys and rotations in a hash-chained, append-only table per organisation,
+    also written to the application log (`dbforensics.security`). Login lockout after 5 failures in 15 minutes; 10 refusals for one
+    caller in 5 minutes raise a `SECURITY_ALERT`. API: `GET /api/v1/security/events`, `.../events/verify`, `.../status`.
+  - mTLS to the metadata database: `scripts/dev-certs.sh` + `docker-compose.tls.yml` (certificate-only authentication,
+    `sslmode=verify-full`, `DBF_REQUIRE_DB_TLS` refuses to start otherwise).
+  - Backups: `scripts/backup.sh` (pg_dump) and `scripts/restore-check.sh` (restores into a scratch database and compares every table).
 
 ## Run it
 ```
@@ -103,14 +120,18 @@ statement). Grant read-only access only; without it the API answers 422 and says
   the statements behind a deadlock are not named.
 - The AI copilot's safety checks are tested with a scripted model that imitates a prompt-injection takeover (refused tools,
   invented citations, destructive SQL). No real model has been run against them in this repository and no injection evaluation
-  against a real model exists. Tool permissions are code, not OPA policy; there are no per-user AI roles or spending limits beyond
-  the per-run budget.
+  against a real model exists. Tool permissions within an investigation are code; who may start or approve one is role policy
+  (Phase 9). There are no spending limits beyond the per-run budget.
 - Not built yet: retention policy, redaction metadata, event types other than `snapshot`, incident auto-detection.
 
 ## Known gaps (do not deploy to production yet)
-- No login throttling, refresh tokens, MFA, roles beyond one admin per organisation. Open self-registration.
+- No refresh tokens, MFA, SSO or invitation emails; open self-registration (a new account can do nothing until it joins or
+  creates an organisation). Login lockout is per email, so anyone can lock an account for 15 minutes.
 - Tenant isolation is application-level only; PostgreSQL row-level security is not enabled yet.
-- One env-supplied encryption key; no rotation or KMS. JWT signing key is symmetric and env-supplied.
+- Keys come from the environment, not a KMS; the JWT signing key is symmetric. Service accounts use DBForensics-issued keys; federation
+  with Kubernetes or cloud workload identity (OIDC token exchange) is not built.
+- TLS covers API to metadata database. Browser to web, web to API and API to OPA are plain HTTP inside the compose network; terminate
+  TLS at an ingress or mesh in front of them.
 - DNS rebinding between the SSRF check and the connection is not closed (see `TargetValidator`).
 - Flyway migrations live in `apps/api/src/main/resources/db/migration`, not the top-level `database/` folder.
-- No Kubernetes, Helm, OPA, metrics or tracing.
+- No Kubernetes, Helm, metrics or tracing.

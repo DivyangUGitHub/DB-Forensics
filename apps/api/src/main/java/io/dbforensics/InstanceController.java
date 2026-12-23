@@ -35,6 +35,9 @@ class InstanceController {
 
     record TestResult(boolean ok, String message) {}
 
+    /** New monitoring credentials for a target, for example after rotating the role's password on the server. */
+    record NewCredentials(@Size(max = 63) String username, @NotBlank @Size(max = 256) String password) {}
+
     private static final String COLS =
         "id, name, host, port, database, username, sslmode, last_test_ok, last_test_at, last_test_message, "
         + "collecting, last_collect_at, last_collect_error";
@@ -44,10 +47,15 @@ class InstanceController {
     private final CredentialCipher cipher;
     private final Props props;
     private final TargetConnector connector;
+    private final SecurityLog security;
 
-    InstanceController(JdbcClient db, Tenants tenants, CredentialCipher cipher, Props props, TargetConnector connector) {
+    InstanceController(JdbcClient db, Tenants tenants, CredentialCipher cipher, Props props, TargetConnector connector,
+                       SecurityLog security) {
         this.db = db; this.tenants = tenants; this.cipher = cipher; this.props = props; this.connector = connector;
+        this.security = security;
     }
+
+    @Policy.Requires("instance.write")
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
@@ -70,11 +78,15 @@ class InstanceController {
         }
     }
 
+    @Policy.Requires("instance.read")
+
     @GetMapping
     List<Instance> list(Authentication a) {
         return db.sql("select " + COLS + " from db_instances where org_id = :o order by name")
             .param("o", tenants.org(a)).query(Instance.class).list();
     }
+
+    @Policy.Requires("instance.read")
 
     @GetMapping("/{id}")
     Instance get(@PathVariable UUID id, Authentication a) {
@@ -82,6 +94,8 @@ class InstanceController {
             .param("i", id).param("o", tenants.org(a)).query(Instance.class).optional()
             .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND));
     }
+
+    @Policy.Requires("instance.test")
 
     @PostMapping("/{id}/test-connection")
     TestResult test(@PathVariable UUID id, Authentication a) {
@@ -102,5 +116,24 @@ class InstanceController {
         db.sql("update db_instances set last_test_at = now(), last_test_ok = :ok, last_test_message = :m where id = :i and org_id = :o")
             .param("ok", r.ok()).param("m", r.message()).param("i", id).param("o", org).update();
         return r;
+    }
+
+    /** Replaces the stored credentials; the old password is overwritten, never returned, and the last test is cleared. */
+    @Policy.Requires("instance.write")
+    @PostMapping("/{id}/credentials")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    void rotateCredentials(@PathVariable UUID id, @Valid @RequestBody NewCredentials b, Authentication a,
+                           jakarta.servlet.http.HttpServletRequest req) {
+        UUID org = tenants.org(a);
+        boolean newUser = b.username() != null && !b.username().isBlank();
+        int n = db.sql("""
+                update db_instances set password_enc = :pw, username = coalesce(:u, username),
+                  last_test_at = null, last_test_ok = null, last_test_message = null
+                where id = :i and org_id = :o""")
+            .param("pw", cipher.encrypt(b.password())).param("u", newUser ? b.username() : null)
+            .param("i", id).param("o", org).update();
+        if (n == 0) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
+        security.record("CREDENTIALS_ROTATED", org, UUID.fromString(a.getName()), id.toString(), req.getRemoteAddr(),
+            java.util.Map.of("instance", id.toString(), "usernameChanged", newUser));
     }
 }

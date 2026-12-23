@@ -37,9 +37,13 @@ class Config {
 
     @Bean
     SecretKey jwtKey(Props p) {
-        if (p.jwtSecret() == null || p.jwtSecret().getBytes(StandardCharsets.UTF_8).length < 32)
-            throw new IllegalStateException("dbf.jwt-secret must be at least 32 bytes");
-        return new SecretKeySpec(p.jwtSecret().getBytes(StandardCharsets.UTF_8), "HmacSHA256");
+        return hmacKey(p.jwtSecret(), "dbf.jwt-secret");
+    }
+
+    private static SecretKey hmacKey(String secret, String name) {
+        if (secret == null || secret.getBytes(StandardCharsets.UTF_8).length < 32)
+            throw new IllegalStateException(name + " must be at least 32 bytes");
+        return new SecretKeySpec(secret.getBytes(StandardCharsets.UTF_8), "HmacSHA256");
     }
 
     @Bean
@@ -47,9 +51,27 @@ class Config {
         return new NimbusJwtEncoder(new ImmutableSecret<>(k));
     }
 
+    /**
+     * Verifies with the current secret and, during a rotation, also with dbf.jwt-secret-previous, so tokens issued just
+     * before the switch keep working until they expire (15 minutes). New tokens are only ever signed with the current one.
+     */
     @Bean
-    JwtDecoder jwtDecoder(SecretKey k) {
-        return NimbusJwtDecoder.withSecretKey(k).macAlgorithm(MacAlgorithm.HS256).build();
+    JwtDecoder jwtDecoder(SecretKey k, Props p) {
+        JwtDecoder current = NimbusJwtDecoder.withSecretKey(k).macAlgorithm(MacAlgorithm.HS256).build();
+        if (p.jwtSecretPrevious() == null || p.jwtSecretPrevious().isBlank()) return current;
+        JwtDecoder previous = NimbusJwtDecoder.withSecretKey(hmacKey(p.jwtSecretPrevious(), "dbf.jwt-secret-previous"))
+            .macAlgorithm(MacAlgorithm.HS256).build();
+        return token -> {
+            try {
+                return current.decode(token);
+            } catch (org.springframework.security.oauth2.jwt.JwtException e) {
+                try {
+                    return previous.decode(token);
+                } catch (org.springframework.security.oauth2.jwt.JwtException ignored) {
+                    throw e;
+                }
+            }
+        };
     }
 
     @Bean
@@ -59,6 +81,6 @@ class Config {
 
     @Bean
     CredentialCipher cipher(Props p) {
-        return new CredentialCipher(p.encryptionKey());
+        return new CredentialCipher(p.encryptionKey(), p.encryptionKeysPrevious());
     }
 }

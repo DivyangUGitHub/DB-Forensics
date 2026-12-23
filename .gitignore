@@ -2,3 +2,5 @@
 node_modules/
 .next/
 target/
+certs/
+backups/
