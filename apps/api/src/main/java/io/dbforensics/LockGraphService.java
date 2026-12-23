@@ -18,7 +18,7 @@ class LockGraphService {
     record E(int blocked, int blocker, Double waitSeconds) {}
     record D(int pid, String usename, String state, String waitEvent, Double xactSeconds) {}
     record W(int pid, String locktype, String mode, String relation) {}
-    record S(UUID evidenceId, long seq, OffsetDateTime observedAt, int blocked, int blocker) {}
+    record S(UUID evidenceId, long seq, OffsetDateTime observedAt, int blocked, int blocker, Double waitSeconds) {}
     record DL(long seq, OffsetDateTime observedAt, Long deadlocks) {}
 
     private static final String BLOCKING = "coalesce(e.payload_json::jsonb -> 'blocking', '[]'::jsonb)";
@@ -93,6 +93,26 @@ class LockGraphService {
         return out;
     }
 
+    /**
+     * When the longest wait directly behind {@code root} began: snapshot time minus that edge's wait_seconds (time since the blocked
+     * statement started). Null when no edge carries wait_seconds (older evidence).
+     */
+    static OffsetDateTime waitingSince(OffsetDateTime at, List<S> snap, int root) {
+        Double max = null;
+        for (S s : snap) {
+            if (s.blocker() == root && s.waitSeconds() != null && s.waitSeconds() >= 0 && (max == null || s.waitSeconds() > max)) {
+                max = s.waitSeconds();
+            }
+        }
+        return max == null ? null : at.minusNanos(Math.round(max * 1e9));
+    }
+
+    private static OffsetDateTime earlier(OffsetDateTime a, OffsetDateTime b) {
+        if (a == null) return b;
+        if (b == null) return a;
+        return a.isBefore(b) ? a : b;
+    }
+
     /** Every blocking episode stored inside an incident window; null when the incident is not in this organisation. */
     Map<String, Object> dependency(UUID org, UUID incidentId) {
         record Win(UUID instanceId, OffsetDateTime windowStart, OffsetDateTime windowEnd) {}
@@ -105,13 +125,13 @@ class LockGraphService {
             .param("i", w.instanceId()).param("o", org).param("s", w.windowStart()).param("e", w.windowEnd()).query(Integer.class).single();
 
         List<S> rows = db.sql("select e.id as evidence_id, e.seq, e.observed_at, (x ->> 'blocked_pid')::int as blocked, "
-                + "(x ->> 'blocking_pid')::int as blocker from evidence e cross join lateral jsonb_array_elements(" + BLOCKING + ") x "
+                + "(x ->> 'blocking_pid')::int as blocker, (x ->> 'wait_seconds')::float8 as wait_seconds from evidence e cross join lateral jsonb_array_elements(" + BLOCKING + ") x "
                 + "where e.instance_id = :i and e.org_id = :o and e.event_type = 'snapshot' and e.observed_at between :s and :e order by e.seq limit " + MAX_ROWS)
             .param("i", w.instanceId()).param("o", org).param("s", w.windowStart()).param("e", w.windowEnd()).query(S.class).list();
         Map<UUID, List<S>> bySnapshot = new LinkedHashMap<>();
         for (S s : rows) bySnapshot.computeIfAbsent(s.evidenceId(), k -> new ArrayList<>()).add(s);
 
-        record Acc(OffsetDateTime first, OffsetDateTime last, int count, int maxBlocked) {}
+        record Acc(OffsetDateTime first, OffsetDateTime last, int count, int maxBlocked, OffsetDateTime waitingSince) {}
         Map<Integer, Acc> blockers = new LinkedHashMap<>();
         UUID peak = null;
         int peakBlocked = 0;
@@ -122,8 +142,9 @@ class LockGraphService {
             if (distinctBlocked > peakBlocked) { peakBlocked = distinctBlocked; peak = entry.getKey(); }
             OffsetDateTime at = snap.get(0).observedAt();
             for (var r : a.roots()) {
-                blockers.merge(r.pid(), new Acc(at, at, 1, r.blockedTotal()),
-                    (o, n) -> new Acc(o.first(), at, o.count() + 1, Math.max(o.maxBlocked(), n.maxBlocked())));
+                OffsetDateTime since = waitingSince(at, snap, r.pid());
+                blockers.merge(r.pid(), new Acc(at, at, 1, r.blockedTotal(), since),
+                    (o, n) -> new Acc(o.first(), at, o.count() + 1, Math.max(o.maxBlocked(), n.maxBlocked()), earlier(o.waitingSince(), n.waitingSince())));
             }
         }
 
@@ -155,6 +176,8 @@ class LockGraphService {
             m.put("pid", e.getKey());
             m.put("firstSeen", e.getValue().first().toInstant().toString());
             m.put("lastSeen", e.getValue().last().toInstant().toString());
+            var since = e.getValue().waitingSince();
+            m.put("waitingSince", since == null ? null : since.toInstant().toString());
             m.put("snapshots", e.getValue().count());
             m.put("maxBlocked", e.getValue().maxBlocked());
             bl.add(m);
@@ -167,7 +190,10 @@ class LockGraphService {
             "Only snapshots that were stored are used. Between two snapshots (15 s by default) anything can start and end unseen.",
             "PostgreSQL aborts one side of a deadlock within about a second, so the cycle is rarely visible in a snapshot. "
                 + "The deadlock counter shows that one happened; the server log holds the details and is not read yet.",
-            "Sessions are matched by process id only; a process id can be reused over a long window."));
+            "Sessions are matched by process id only; a process id can be reused over a long window.",
+            "waitingSince is when the longest-waiting session directly behind a blocker started its statement (snapshot time minus "
+                + "wait_seconds). It is an upper bound on the wait and is usually far closer to the real start than firstSeen "
+                + "(docs/research.md)."));
         return out;
     }
 }

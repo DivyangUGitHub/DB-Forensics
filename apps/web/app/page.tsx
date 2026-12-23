@@ -26,7 +26,7 @@ type Graph = {
 };
 type DepGraph = {
   snapshotsInWindow: number; snapshotsWithBlocking: number; peak: Graph | null;
-  blockers: { pid: number; firstSeen: string; lastSeen: string; snapshots: number; maxBlocked: number }[];
+  blockers: { pid: number; waitingSince: string | null; firstSeen: string; lastSeen: string; snapshots: number; maxBlocked: number }[];
   deadlocks: { counterFirst: number | null; counterLast: number | null; increases: { seq: number; observedAt: string; from: number; to: number }[] };
   notes: string[];
 };
@@ -467,7 +467,7 @@ export default function Home() {
                     relation: n.waitsFor!.relation, meaning: n.waitsFor!.meaning,
                   }))} />
                   <Rows title="Blockers across the window" rows={dep.data.blockers.map((b) => ({
-                    pid: b.pid, firstSeen: new Date(b.firstSeen).toLocaleTimeString(), lastSeen: new Date(b.lastSeen).toLocaleTimeString(),
+                    pid: b.pid, waitingSince: b.waitingSince ? new Date(b.waitingSince).toLocaleTimeString() : 'unknown', firstSeen: new Date(b.firstSeen).toLocaleTimeString(), lastSeen: new Date(b.lastSeen).toLocaleTimeString(),
                     snapshots: b.snapshots, maxBlocked: b.maxBlocked,
                   }))} />
                 </>

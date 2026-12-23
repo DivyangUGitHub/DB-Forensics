@@ -1,10 +1,40 @@
 # DBForensics
 
-Production database forensics for PostgreSQL. **Status: Phases 1 to 7** (foundation, live snapshot, evidence recorder, lock graphs, query performance, replay, deterministic
-root-cause reports). No AI exists yet; none of it is claimed.
+Production database forensics for PostgreSQL. **Status: all ten build phases are implemented, and one research experiment has
+been run** ([docs/research.md](docs/research.md)). Every claim below names the test or measurement behind it; what is not built
+or not verified is listed under "Evidence limits" and "Known gaps".
 
-Research motivation: *Where LLM Agents Get Stuck Debugging Databases: Access More Than Reasoning*
-(arXiv 2611.17304). Not independently verified or reproduced here.
+## The problem
+When a PostgreSQL database stalls, the useful evidence disappears within seconds: lock waits end, sessions disconnect, counters
+move on. DBForensics records read-only runtime evidence while an incident happens and keeps it tamper-evident. From that record
+it rebuilds who blocked whom and which queries changed, reproduces the incident's shape in isolation, and writes root-cause
+reports that cite the exact evidence they rest on. An optional AI assistant reads the same evidence but never gets credentials,
+SQL or network access.
+
+## How it works
+A Next.js dashboard and a Spring Boot API (Java 25) on a PostgreSQL 18 metadata database. Collectors poll monitored databases
+with fixed read-only SQL as a `pg_monitor` role, and each snapshot is appended to a per-instance hash chain. Everything after
+that (lock graphs, query comparisons, replays, reports, AI tools) reads the stored evidence, not the live database.
+Components, data flow, architecture decision records and the threat model are in [docs/architecture.md](docs/architecture.md).
+Endpoints and roles are in [docs/api.md](docs/api.md).
+
+## What is original here
+- The per-instance hash-chained evidence record, with deterministic root-cause reports that pin the evidence digest they used.
+- Lock dependency reconstruction from stored snapshots (wait-for graphs, root blockers, chains, cycles). It was measured against
+  generated ground truth and against PostgreSQL's own `log_lock_waits` ([docs/research.md](docs/research.md)):
+  - Recall follows min(1, B/Δ) for episode duration B and snapshot interval Δ.
+  - Every observed episode was attributed to the right root blocker.
+  - Dating an episode with the recorded `wait_seconds` is accurate to tens of milliseconds at any interval, against up to
+    seconds for first-seen dating. The product now uses this (`waitingSince`).
+- Structural incident replay: a lock chain, deadlock or plan change is rebuilt on synthetic data in an isolated instance.
+  Reproducibility is checked by structural signature, not by timing.
+- An AI copilot treated as an untrusted component. Its tools are bound to one incident, its citations are checked, suggested SQL
+  is reviewed and never run, and every step is audited.
+
+## Inspiration
+*Where LLM Agents Get Stuck Debugging Databases: Access More Than Reasoning* (arXiv 2611.17304) argues that database diagnosis is
+limited by access to the right runtime state. DBForensics builds that access safely. It does not reproduce the paper's incidents
+or results, and nothing here claims to.
 
 ## What Phase 1 does
 Register, log in (Argon2id, 15-minute JWT), create an organisation, register a PostgreSQL instance (password encrypted
@@ -118,6 +148,30 @@ docker run --rm -v "$PWD:/src" -v m2cache:/root/.m2 -v /var/run/docker.sock:/var
 **Capture plan** needs the monitoring role to have `SELECT` on the tables a query reads (EXPLAIN checks the same privileges as the
 statement). Grant read-only access only; without it the API answers 422 and says so.
 
+## Reproduce an incident
+With the compose stack up, register the demo target (above) and start its collector, then from the repository root:
+```
+scripts/demo-incident.sh lock-chain 60   # one session holds a row lock, three queue behind it
+scripts/demo-incident.sh deadlock        # PostgreSQL aborts one of two transfers
+scripts/demo-incident.sh regression      # the same query with, then without, an index (about 3 minutes)
+```
+Then create an incident whose window covers the run and open its timeline, dependency graph, query changes and report. To
+rebuild the incident's shape in isolation, run a replay. The full walkthrough, with what you should see at each step, is in
+[docs/demo.md](docs/demo.md).
+
+## Benchmarks
+- Lock reconstruction accuracy and collector overhead: [docs/research.md](docs/research.md#reproduce). The command is
+  `mvn -B test -Dtest=ReconstructionExperiment -Dexperiment.reps=5` from `apps/api` (about 17 minutes).
+- API and web load (k6), with results from a single-node cluster: [docs/operations.md](docs/operations.md#capacity).
+- Restore time: [docs/operations.md](docs/operations.md#recovery-objectives-measured-not-promised).
+
+Not benchmarked yet: dashboard load time, storage growth over time, and OLTPBench workloads.
+
+## How security is enforced
+Default-deny policy per endpoint, organisation resolved on the server, encrypted target credentials, read-only collectors that
+refuse superuser roles, SSRF checks, hash-chained evidence and security logs, an isolated replay instance, and an AI with no
+privileges. The requirements, and the test behind each one, are in [docs/security.md](docs/security.md).
+
 ## Evidence limits
 - The chain detects edited, reordered, removed or truncated-from-the-start records. It does not stop someone with full
   write access from rewriting the whole chain, and it cannot detect records removed from the end. Signed checkpoints are not built.
@@ -150,3 +204,10 @@ statement). Grant read-only access only; without it the API answers 422 and says
 - Flyway migrations live in `apps/api/src/main/resources/db/migration`, not the top-level `database/` folder.
 - No distributed tracing. The bundled PostgreSQL in the Helm chart has no replication; use a managed database in production.
 - The CI workflow has not been run on GitHub yet; its steps were run locally where possible (see docs/deployment.md#verified).
+
+## Future research
+See [docs/research.md](docs/research.md#future-research):
+- adaptive sampling while blocking is present;
+- combining snapshots with server lock-wait logs or eBPF;
+- workloads with deadlocks and connection poolers;
+- evaluating the AI copilot against adversarial database content with a real model (needs approval for a paid API).

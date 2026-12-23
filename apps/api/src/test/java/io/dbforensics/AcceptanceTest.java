@@ -238,6 +238,10 @@ class AcceptanceTest {
             var dep = send("GET", "/api/v1/incidents/" + incId + "/dependency-graph", alice, null);
             assertEquals(200, dep.statusCode(), dep.body());
             assertTrue(dep.body().contains("\"snapshotsWithBlocking\":1") && dep.body().contains("\"peak\":{"), dep.body());
+            // The wait started before the snapshot that saw it: waitingSince is snapshot time minus wait_seconds.
+            var since = java.time.Instant.parse(field(dep.body(), "waitingSince"));
+            var seen = java.time.Instant.parse(field(dep.body(), "firstSeen"));
+            assertTrue(since.isBefore(seen) && since.isAfter(seen.minusSeconds(60)), dep.body());
             assertEquals(404, send("GET", "/api/v1/incidents/" + incId + "/dependency-graph", bob, null).statusCode());
 
             lockA.rollback();
