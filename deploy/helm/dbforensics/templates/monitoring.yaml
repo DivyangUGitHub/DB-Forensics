@@ -24,3 +24,16 @@ metadata:
 spec:
 {{ .Files.Get "files/alerts.yaml" | indent 2 }}
 {{- end }}
+{{- if .Values.metrics.grafanaDashboard.enabled }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "dbf.fullname" . }}-grafana-dashboard
+  labels:
+    {{- include "dbf.labels" . | nindent 4 }}
+    {{- with .Values.metrics.grafanaDashboard.labels }}{{ toYaml . | nindent 4 }}{{ end }}
+data:
+  dbforensics-api.json: |-
+{{ .Files.Get "files/grafana-dashboard.json" | indent 4 }}
+{{- end }}

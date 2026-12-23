@@ -1,5 +1,7 @@
 package io.dbforensics;
 
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -31,8 +33,10 @@ class EvidenceRetention {
     private final TransactionTemplate tx;
     private final SecurityLog security;
 
-    EvidenceRetention(JdbcClient db, TransactionTemplate tx, SecurityLog security) {
-        this.db = db; this.tx = tx; this.security = security;
+    private final ObservationRegistry observations;
+
+    EvidenceRetention(JdbcClient db, TransactionTemplate tx, SecurityLog security, ObservationRegistry observations) {
+        this.db = db; this.tx = tx; this.security = security; this.observations = observations;
     }
 
     @EventListener(ApplicationReadyEvent.class)
@@ -43,6 +47,11 @@ class EvidenceRetention {
 
     /** Returns what was removed. Safe to call concurrently from several replicas: the functions serialise themselves. */
     List<Removed> run() {
+        return Observation.createNotStarted("dbf.evidence.maintenance", observations).contextualName("evidence partitions and retention")
+            .observe(this::maintain);
+    }
+
+    private List<Removed> maintain() {
         try {
             return DbScope.asSystem(() -> {
                 Integer made = tx.execute(s -> db.sql("select evidence_ensure_partitions(now(), 2)").query(Integer.class).single());

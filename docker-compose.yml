@@ -79,6 +79,10 @@ services:
       DBF_EVIDENCE_RETENTION_DAYS: ${DBF_EVIDENCE_RETENTION_DAYS:-0}   # 0 keeps all evidence; see docs/operations.md
       DBF_POLICY_ENGINE: ${DBF_POLICY_ENGINE:-builtin}   # "opa" needs: docker compose --profile opa up
       DBF_OPA_URL: http://opa:8181
+      # Traces over OTLP/HTTP; "true" needs: docker compose --profile observability up (Jaeger receives them).
+      DBF_TRACING_ENABLED: ${DBF_TRACING_ENABLED:-false}
+      DBF_TRACE_SAMPLE_RATE: ${DBF_TRACE_SAMPLE_RATE:-1.0}
+      DBF_OTLP_TRACES_ENDPOINT: http://jaeger:4318/v1/traces
     networks: [default, replay]
     ports:
       - "127.0.0.1:8080:8080"
@@ -97,6 +101,45 @@ services:
     command: ["run", "--server", "--addr=0.0.0.0:8181", "--log-level=error", "/policy/authz.rego", "/policy/data.json"]
     volumes:
       - ./apps/api/src/main/resources/policy:/policy:ro
+
+  # Optional observability (docker compose --profile observability up -d): Prometheus scrapes the API and evaluates the
+  # alert rules, Jaeger stores traces (set DBF_TRACING_ENABLED=true), Grafana shows the DBForensics dashboard. UIs are
+  # published on 127.0.0.1 only. Grafana refuses to start without GRAFANA_ADMIN_PASSWORD.
+  prometheus:
+    image: prom/prometheus:v3.7.3
+    profiles: ["observability"]
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.retention.time=7d"]
+    volumes:
+      - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/helm/dbforensics/files/alerts.yaml:/etc/prometheus/alerts.yaml:ro
+    ports:
+      - "127.0.0.1:9090:9090"
+
+  jaeger:
+    image: jaegertracing/jaeger:2.13.0
+    profiles: ["observability"]
+    ports:
+      - "127.0.0.1:16686:16686"   # UI; OTLP (4318) stays inside the compose network
+
+  grafana:
+    image: grafana/grafana:12.3.1
+    profiles: ["observability"]
+    entrypoint: ["/bin/sh", "-c", "[ -n \"$$GF_SECURITY_ADMIN_PASSWORD\" ] || { echo 'set GRAFANA_ADMIN_PASSWORD in .env' >&2; exit 1; }; exec /run.sh"]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/dbforensics.json
+    volumes:
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/helm/dbforensics/files/grafana-dashboard.json:/var/lib/grafana/dashboards/dbforensics.json:ro
+    depends_on: [prometheus, jaeger]
+    ports:
+      - "127.0.0.1:3001:3000"
 
   web:
     build:

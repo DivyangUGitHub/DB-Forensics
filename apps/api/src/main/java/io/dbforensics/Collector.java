@@ -10,6 +10,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
@@ -25,9 +27,10 @@ class Collector {
     private final TargetConnector connector;
     private final EvidenceService evidence;
     private final JdbcClient db;
+    private final ObservationRegistry observations;
 
-    Collector(TargetConnector connector, EvidenceService evidence, JdbcClient db) {
-        this.connector = connector; this.evidence = evidence; this.db = db;
+    Collector(TargetConnector connector, EvidenceService evidence, JdbcClient db, ObservationRegistry observations) {
+        this.connector = connector; this.evidence = evidence; this.db = db; this.observations = observations;
     }
 
     Map<String, Object> snapshot(UUID org, UUID instance) throws SQLException {
@@ -36,6 +39,13 @@ class Collector {
 
     /** Takes a snapshot and appends it to the instance's evidence chain. */
     EvidenceService.Rec collectNow(UUID org, UUID instance) throws SQLException {
+        // A span per collection (and the timer dbf_collect_seconds); ids are high-cardinality, so they go on the span only.
+        return Observation.createNotStarted("dbf.collect", observations).contextualName("collect snapshot")
+            .highCardinalityKeyValue("dbf.org", org.toString()).highCardinalityKeyValue("dbf.instance", instance.toString())
+            .observeChecked(() -> collectAndRecord(org, instance));
+    }
+
+    private EvidenceService.Rec collectAndRecord(UUID org, UUID instance) throws SQLException {
         Instant at = Instant.now().truncatedTo(ChronoUnit.MICROS);
         Map<String, Object> payload = snapshot(org, instance);
         EvidenceService.Rec rec = evidence.record(org, instance, "snapshot", at, SOURCES, payload);

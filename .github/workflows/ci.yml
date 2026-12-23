@@ -112,6 +112,19 @@ jobs:
         run: docker run --rm -v "$PWD/apps/api/src/main/resources/policy:/p:ro" openpolicyagent/opa:1.23.3 test /p -v
       - name: Alert rules are valid
         run: docker run --rm -v "$PWD/deploy/helm/dbforensics/files:/f:ro" --entrypoint promtool prom/prometheus:v3.5.0 check rules /f/alerts.yaml
+      - name: Grafana dashboard is valid JSON and every panel query is valid PromQL
+        run: |
+          mkdir -p /tmp/dash
+          python3 - <<'PY'
+          import json
+          d = json.load(open('deploy/helm/dbforensics/files/grafana-dashboard.json'))
+          exprs = [t['expr'] for p in d['panels'] for t in p.get('targets', [])]
+          rules = [{'record': f'dashboard:query{i}', 'expr': e.replace('$job', '.*').replace('$__rate_interval', '5m')}
+                   for i, e in enumerate(exprs)]
+          json.dump({'groups': [{'name': 'dashboard', 'rules': rules}]}, open('/tmp/dash/rules.json', 'w'))
+          print(len(rules), 'queries')
+          PY
+          docker run --rm -v /tmp/dash:/d:ro --entrypoint promtool prom/prometheus:v3.5.0 check rules /d/rules.json
       - uses: azure/setup-helm@v4
         with: { version: v3.18.4 }
       - name: helm lint and render every optional part
@@ -120,7 +133,8 @@ jobs:
           helm template t deploy/helm/dbforensics --set existingSecret=x > /dev/null
           helm template t deploy/helm/dbforensics --set existingSecret=x --set policy.engine=opa \
             --set ingress.enabled=true --set autoscaling.enabled=true \
-            --set metrics.serviceMonitor.enabled=true --set metrics.prometheusRule.enabled=true > /dev/null
+            --set metrics.serviceMonitor.enabled=true --set metrics.prometheusRule.enabled=true \
+            --set metrics.grafanaDashboard.enabled=true --set tracing.enabled=true > /dev/null
           helm template t deploy/helm/dbforensics --set existingSecret=x --set postgresql.enabled=false \
             --set database.url='jdbc:postgresql://db.example:5432/dbforensics?sslmode=verify-full' > /dev/null
 

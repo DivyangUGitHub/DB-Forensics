@@ -17,8 +17,32 @@ Security alerts (`DBForensicsSecurityAlert`, `DBForensicsLoginLockouts`) and key
 - Metrics: `GET :8081/actuator/prometheus`. Application metrics:
   - `dbf_collections_total{result="ok|failed"}`: scheduled evidence collections.
   - `dbf_security_events_total{kind=...}`: security log entries by kind.
+  - `dbf_collect_seconds`, `dbf_report_seconds`, `dbf_replay_seconds{dbf_scenario=...}`, `dbf_evidence_maintenance_seconds`:
+    duration histograms of a collection, a report, a replay run and the partition/retention job (from the same
+    observations as the trace spans below).
   - Also `http_server_requests_seconds_*` (with histogram buckets), `hikaricp_connections_*`, `jvm_*`.
 - Web: `GET :3000/healthz`.
+
+## Dashboards and traces
+
+- Grafana dashboard "DBForensics API" (`deploy/helm/dbforensics/files/grafana-dashboard.json`): request rate by outcome,
+  5xx share, latency percentiles and slowest routes; collections by result and duration; report and replay durations;
+  security events by kind; database pool, heap and CPU. It takes the Prometheus data source and job as variables.
+  In Kubernetes set `metrics.grafanaDashboard.enabled=true`: a ConfigMap labelled `grafana_dashboard: "1"` is picked up by
+  the Grafana sidecar of kube-prometheus-stack.
+- Traces (OpenTelemetry, OTLP/HTTP): every HTTP request with its Spring Security steps, scheduled jobs, and the spans
+  `collect snapshot`, `generate report`, `replay <scenario>` (a child of the request that queued it, across the replay
+  thread) and `evidence partitions and retention`. Off by default. Turn on with `DBF_TRACING_ENABLED=true`,
+  `DBF_OTLP_TRACES_ENDPOINT` (for example `http://otel-collector:4318/v1/traces`) and `DBF_TRACE_SAMPLE_RATE` (0.0 to 1.0,
+  default 0.1); in Helm, `tracing.enabled`, `tracing.endpoint`, `tracing.sampleRate`. Management-port requests (scrapes,
+  probes) are not traced. Log lines carry the trace and span id while a span is active.
+- What spans contain: route templates, status, outcome, organisation/instance/incident/replay ids and Spring Security
+  decision details. Not request bodies, headers, tokens, SQL text or evidence payloads. A collector or tracing backend
+  still learns which tenant did what and when, so treat it as part of the deployment's trusted base.
+- Local stack: `docker compose --profile observability up -d` starts Prometheus (http://127.0.0.1:9090, with the alert
+  rules loaded), Jaeger (http://127.0.0.1:16686) and Grafana (http://127.0.0.1:3001, user `admin`, password
+  `GRAFANA_ADMIN_PASSWORD` from `.env`; it refuses to start without one). Add `DBF_TRACING_ENABLED=true` to `.env` and
+  recreate the API to send traces to Jaeger.
 
 ## Runbooks
 

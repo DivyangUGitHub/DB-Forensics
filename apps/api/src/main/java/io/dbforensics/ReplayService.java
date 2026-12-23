@@ -16,6 +16,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -52,8 +54,10 @@ class ReplayService {
         return t;
     });
 
-    ReplayService(JdbcClient db, Props props, LockGraphService graphs) {
-        this.db = db; this.props = props; this.graphs = graphs;
+    private final ObservationRegistry observations;
+
+    ReplayService(JdbcClient db, Props props, LockGraphService graphs, ObservationRegistry observations) {
+        this.db = db; this.props = props; this.graphs = graphs; this.observations = observations;
     }
 
     UUID start(UUID org, UUID user, Req r) {
@@ -95,7 +99,12 @@ class ReplayService {
             .param("o", org).param("i", r.incidentId()).param("s", r.scenario()).param("seed", seed)
             .param("p", EvidenceChain.canonicalJson(params)).param("u", user).query(UUID.class).single();
         int d = depth;
-        pool.submit(() -> DbScope.asOrg(org, () -> run(id, r.scenario(), seed, d, repeat)));
+        // The run happens on the replay thread; its span is a child of the request that queued it.
+        Observation parent = observations.getCurrentObservation();
+        pool.submit(() -> Observation.createNotStarted("dbf.replay", observations).contextualName("replay " + r.scenario())
+            .parentObservation(parent).lowCardinalityKeyValue("dbf.scenario", r.scenario())
+            .highCardinalityKeyValue("dbf.replay", id.toString())
+            .observe(() -> DbScope.asOrg(org, () -> run(id, r.scenario(), seed, d, repeat))));
         return id;
     }
 

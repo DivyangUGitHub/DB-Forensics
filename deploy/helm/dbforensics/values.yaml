@@ -116,3 +116,14 @@ metrics:
     interval: 30s
   prometheusRule:
     enabled: false
+  # ConfigMap with the "DBForensics API" Grafana dashboard, labelled for the Grafana sidecar (kube-prometheus-stack
+  # picks up ConfigMaps labelled grafana_dashboard: "1" in the namespaces it watches).
+  grafanaDashboard:
+    enabled: false
+    labels: { grafana_dashboard: "1" }
+
+# Traces from the API over OTLP/HTTP to a collector (OpenTelemetry Collector, Jaeger, Tempo). Off unless enabled.
+tracing:
+  enabled: false
+  endpoint: http://otel-collector.observability:4318/v1/traces
+  sampleRate: 0.1

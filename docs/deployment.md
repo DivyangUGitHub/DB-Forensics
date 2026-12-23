@@ -154,6 +154,9 @@ Without an ingress: `kubectl -n dbforensics port-forward svc/dbf-dbforensics-web
   service's `management` port.
 - Alerts: `deploy/helm/dbforensics/files/alerts.yaml` (8 rules; `metrics.prometheusRule.enabled=true` installs them).
   Each alert links to a runbook in [operations.md](operations.md).
+- Dashboard: `metrics.grafanaDashboard.enabled=true` ships the Grafana dashboard as a ConfigMap for the Grafana sidecar.
+- Traces: `tracing.enabled=true` with `tracing.endpoint` (an OTLP/HTTP traces URL, usually an OpenTelemetry Collector) and
+  `tracing.sampleRate`. What spans contain is listed in [operations.md](operations.md#dashboards-and-traces).
 - Logs: plain text on stdout. Security events are also logged under the logger `dbforensics.security`.
 
 ## 6. Upgrades

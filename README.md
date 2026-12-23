@@ -120,6 +120,8 @@ superuser roles. Every instance query is scoped to the caller's organisation, re
   - Metrics for Prometheus on a separate management port (8081): collections, security events, HTTP latency histograms,
     connection pool, JVM. Eight alert rules (`deploy/helm/dbforensics/files/alerts.yaml`) with runbooks in
     [docs/operations.md](docs/operations.md), which also has the backup/restore procedure and measured restore time.
+  - Grafana dashboard and OpenTelemetry traces (off by default); `docker compose --profile observability up -d` adds
+    Prometheus, Jaeger and Grafana locally ([docs/operations.md](docs/operations.md#dashboards-and-traces)).
   - The web app forwards `/api/*` to the API at run time (`API_URL`), so one image works in every environment; it sets
     `nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`.
   - Dashboard (Next.js, Tailwind CSS 4, shadcn/ui on Radix, TanStack Query, Recharts): overview, instances (health, collectors,
@@ -224,7 +226,8 @@ privileges. The requirements, and the test behind each one, are in [docs/securit
 - TLS covers API to metadata database. Browser to web, web to API and API to OPA are plain HTTP inside the compose network; terminate
   TLS at an ingress or mesh in front of them.
 - Flyway migrations live in `apps/api/src/main/resources/db/migration`, not the top-level `database/` folder.
-- No distributed tracing. The bundled PostgreSQL in the Helm chart has no replication; use a managed database in production.
+- Traces cover the API only (HTTP, security, scheduled jobs, collection, reports, replays, retention); database calls
+  and the web app are not traced. The bundled PostgreSQL in the Helm chart has no replication; use a managed database in production.
 - The CI workflow has not been run on GitHub yet; its steps were run locally where possible (see docs/deployment.md#verified).
 
 ## Future research

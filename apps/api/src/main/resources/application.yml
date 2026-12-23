@@ -17,7 +17,18 @@ management:
   endpoint.health:
     probes.enabled: true
     show-details: never
-  metrics.distribution.percentiles-histogram.http.server.requests: true
+  metrics.distribution.percentiles-histogram:
+    http.server.requests: true
+    dbf: true                    # dbf.collect, dbf.report, dbf.replay, dbf.evidence.maintenance timers (from the spans below)
+  # Traces: HTTP requests, scheduled jobs, collections, reports, replays and evidence maintenance, exported over OTLP/HTTP
+  # only when DBF_TRACING_ENABLED=true. Span attributes carry ids, never credentials, SQL text or evidence payloads.
+  tracing:
+    sampling.probability: ${DBF_TRACE_SAMPLE_RATE:0.1}
+    export.otlp.enabled: ${DBF_TRACING_ENABLED:false}
+  opentelemetry:
+    resource-attributes:
+      service.name: dbforensics-api
+    tracing.export.otlp.endpoint: ${DBF_OTLP_TRACES_ENDPOINT:http://localhost:4318/v1/traces}
 server:
   error.include-message: never
   error.include-stacktrace: never

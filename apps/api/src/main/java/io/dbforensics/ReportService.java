@@ -11,6 +11,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.springframework.beans.factory.annotation.Value;
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Service;
 
@@ -39,10 +41,12 @@ class ReportService {
     private final EvidenceService evidence;
     private final QueryService queries;
     private final Duration interval;
+    private final ObservationRegistry observations;
 
     ReportService(JdbcClient db, EvidenceService evidence, QueryService queries,
-                  @Value("${dbf.collect-interval-ms:15000}") long intervalMs) {
+                  @Value("${dbf.collect-interval-ms:15000}") long intervalMs, ObservationRegistry observations) {
         this.db = db; this.evidence = evidence; this.queries = queries; this.interval = Duration.ofMillis(intervalMs);
+        this.observations = observations;
     }
 
     private Win incident(UUID org, UUID incidentId) {
@@ -52,6 +56,12 @@ class ReportService {
 
     /** Builds, stores and returns a report; null when the incident is not in this organisation. */
     Stored generate(UUID org, UUID user, UUID incidentId) {
+        return Observation.createNotStarted("dbf.report", observations).contextualName("generate report")
+            .highCardinalityKeyValue("dbf.incident", incidentId.toString())
+            .observe(() -> build(org, user, incidentId));
+    }
+
+    private Stored build(UUID org, UUID user, UUID incidentId) {
         Win w = incident(org, incidentId);
         if (w == null) return null;
 

@@ -24,6 +24,11 @@
     <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-jdbc</artifactId></dependency>
     <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-actuator</artifactId></dependency>
     <dependency><groupId>io.micrometer</groupId><artifactId>micrometer-registry-prometheus</artifactId></dependency>
+    <!-- Traces (Micrometer Observation -> OpenTelemetry SDK -> OTLP). Nothing is exported until an endpoint is configured. -->
+    <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-opentelemetry</artifactId>
+      <!-- Metrics stay on Prometheus scraping; the OTLP metrics registry would push to localhost:4318 by default. -->
+      <exclusions><exclusion><groupId>io.micrometer</groupId><artifactId>micrometer-registry-otlp</artifactId></exclusion></exclusions>
+    </dependency>
     <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter-flyway</artifactId></dependency>
     <dependency><groupId>org.flywaydb</groupId><artifactId>flyway-database-postgresql</artifactId></dependency>
     <dependency><groupId>org.postgresql</groupId><artifactId>postgresql</artifactId><scope>runtime</scope></dependency>

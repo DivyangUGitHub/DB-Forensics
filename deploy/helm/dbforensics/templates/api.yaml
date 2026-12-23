@@ -89,6 +89,9 @@ spec:
             - { name: DBF_ALLOW_PRIVATE_TARGETS, value: {{ .Values.api.allowPrivateTargets | quote }} }
             - { name: DBF_COLLECT_INTERVAL_MS, value: {{ .Values.api.collectIntervalMs | quote }} }
             - { name: DBF_EVIDENCE_RETENTION_DAYS, value: {{ int .Values.api.evidenceRetentionDays | quote }} }
+            - { name: DBF_TRACING_ENABLED, value: {{ .Values.tracing.enabled | quote }} }
+            - { name: DBF_OTLP_TRACES_ENDPOINT, value: {{ .Values.tracing.endpoint | quote }} }
+            - { name: DBF_TRACE_SAMPLE_RATE, value: {{ .Values.tracing.sampleRate | quote }} }
             - { name: DBF_AI_PROVIDER, value: {{ .Values.api.ai.provider | quote }} }
             - { name: DBF_AI_MODEL, value: {{ .Values.api.ai.model | quote }} }
             - { name: DBF_AI_EFFORT, value: {{ .Values.api.ai.effort | quote }} }
