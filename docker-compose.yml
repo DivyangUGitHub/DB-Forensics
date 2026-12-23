@@ -66,6 +66,8 @@ services:
       DBF_REPLAY_URL: jdbc:postgresql://replay-db:5432/postgres
       DBF_REPLAY_USER: replay
       DBF_REPLAY_PASSWORD: ${REPLAY_ROLE_PASSWORD}
+      DBF_AI_PROVIDER: ${DBF_AI_PROVIDER:-none}   # "anthropic" to enable the AI copilot (paid API)
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
     networks: [default, replay]
     ports:
       - "127.0.0.1:8080:8080"

@@ -46,6 +46,25 @@ superuser roles. Every instance query is scoped to the caller's organisation, re
   Snapshots now also record server connection headroom (`connections` section); older snapshots lack it, so saturation reads
   "not evaluated" for them.
 
+- **AI investigation copilot** (Phase 8, off by default): **Investigate with AI** on an incident lets a language model read that
+  incident's stored evidence through five read-only tools (`get_incident`, `get_root_cause_report`, `get_lock_dependencies`,
+  `get_query_changes`, `get_evidence`) and submit a structured report. The model is treated as untrusted:
+  - It never receives database credentials, a shell, network access or a way to run SQL. Every tool is bound to the one incident,
+    organisation and instance outside the model; arguments are validated in Java and anything else is refused and audited.
+  - Tool results are cleaned of control/format characters, size-capped and marked as data, not instructions.
+  - A finding may cite only evidence ids the model actually retrieved; other citations are dropped, and a finding with none left is
+    lowered to `low`. Suggested SQL is checked by a read-only allow-list (`SqlReview`) and marked `proposed` or `rejected`.
+    DBForensics never runs it: a person can approve or reject each statement, and that decision is only recorded.
+  - Every model turn, tool call, refusal and decision is written to an append-only `ai_audit` table. Budgets: 8 turns, 16 tool calls,
+    400k tokens, one investigation per organisation at a time.
+  API: `GET /api/v1/ai/status`, `POST /api/v1/ai/incidents/{id}/investigate`, `GET /api/v1/ai/incidents/{id}/investigations`,
+  `GET /api/v1/ai/investigations/{id}`, `GET .../{id}/audit`, `POST .../{id}/sql/{index}/decision`.
+  Enable it with `DBF_AI_PROVIDER=anthropic` (model `DBF_AI_MODEL`, default `claude-opus-5-5`; `DBF_AI_EFFORT`, default `high`) and
+  credentials: `ant auth login` for a local run, or `ANTHROPIC_API_KEY` (in `.env` for Docker). This is a paid API and sends the
+  incident's evidence (metrics, lock graphs, queryids, plans; no query text or credentials) to Anthropic. Server-side refusal
+  fallbacks are switched on. Decision record: the copilot lives in the Java API (not a separate Python service) so it reuses the
+  existing tenant checks, evidence chain and audit tables instead of a second service with its own database access.
+
 ## Run it
 ```
 cp .env.example .env     # fill every value; the file lists the openssl commands (Phase 6 added REPLAY_DB_PASSWORD and REPLAY_ROLE_PASSWORD)
@@ -82,6 +101,10 @@ statement). Grant read-only access only; without it the API answers 422 and says
 - Root-cause rules are thresholds chosen by judgement (60 s blocker, 300 s transaction, 90 % connections, 2x query time), not
   tuned or validated on production incidents. They have not been evaluated for precision or recall. Server logs are not read, so
   the statements behind a deadlock are not named.
+- The AI copilot's safety checks are tested with a scripted model that imitates a prompt-injection takeover (refused tools,
+  invented citations, destructive SQL). No real model has been run against them in this repository and no injection evaluation
+  against a real model exists. Tool permissions are code, not OPA policy; there are no per-user AI roles or spending limits beyond
+  the per-run budget.
 - Not built yet: retention policy, redaction metadata, event types other than `snapshot`, incident auto-detection.
 
 ## Known gaps (do not deploy to production yet)

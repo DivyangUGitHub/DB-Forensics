@@ -22,3 +22,8 @@ dbf:
     url: ${DBF_REPLAY_URL:}
     user: ${DBF_REPLAY_USER:}
     password: ${DBF_REPLAY_PASSWORD:}
+  # Optional AI copilot. 'none' (default) or 'anthropic'; the Anthropic SDK reads its own credentials (ANTHROPIC_API_KEY).
+  ai:
+    provider: ${DBF_AI_PROVIDER:none}
+    model: ${DBF_AI_MODEL:claude-opus-5-5}
+    effort: ${DBF_AI_EFFORT:high}

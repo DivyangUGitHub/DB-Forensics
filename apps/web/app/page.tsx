@@ -62,6 +62,23 @@ type RcReport = {
     };
   };
 };
+type AiStatus = { enabled: boolean; provider: string; model: string };
+type AiRow = {
+  id: string; incidentId: string; provider: string; model: string; status: 'queued' | 'running' | 'done' | 'failed';
+  createdAt: string; finishedAt: string | null; inputTokens: number; outputTokens: number;
+  toolCalls: number; refusedCalls: number; error: string | null;
+};
+type AiOutput = {
+  summary: string; nextSteps: string[]; caveats: string[];
+  findings: { statement: string; confidence: string; evidenceIds: string[]; droppedCitations: string[]; supported: boolean }[];
+  diagnosticSql: { index: number; sql: string; purpose: string; review: 'proposed' | 'rejected'; reviewReason: string }[];
+  validation: { droppedCitations: number; unsupportedFindings: number; rejectedSql: number; evidenceIdsSeen: number };
+};
+type AiDetail = {
+  investigation: AiRow; output: AiOutput | null; notice: string;
+  sqlDecisions: { sqlIndex: number; decision: 'approved' | 'rejected'; note: string | null; decidedAt: string }[];
+};
+type AiAudit = { id: number; at: string; kind: string; detailJson: string };
 type Verify = { ok: boolean; records: number; headHash?: string | null; brokenAtSeq?: number; problem?: string };
 type Row = Record<string, string | number | null>;
 type Activity = { collectedAt: string; statementsNote?: string } & Record<string, Row[] | string | undefined>;
@@ -168,6 +185,8 @@ export default function Home() {
   const [replays, setReplays] = useState<Replay[]>([]);
   const [replayView, setReplayView] = useState<string>();
   const [rc, setRc] = useState<RcReport>();
+  const [ai, setAi] = useState<AiStatus>();
+  const [aiView, setAiView] = useState<{ title: string; detail: AiDetail; audit?: AiAudit[] }>();
   const authForm = useRef<HTMLFormElement>(null);
 
   const guard = async (fn: () => Promise<void>) => {
@@ -183,6 +202,7 @@ export default function Home() {
       setIncidents(await call<Incident[]>('/incidents', {}, t));
       setReplays(await call<Replay[]>('/replays', {}, t));
     }
+    setAi(await call<AiStatus>('/ai/status', {}, t));
   }), []);
 
   useEffect(() => { if (token) load(token); }, [token, load]);
@@ -254,6 +274,37 @@ export default function Home() {
 
   const makeReport = (inc: Incident) => guard(async () => {
     setRc(await call<RcReport>(`/incidents/${inc.id}/reports`, { method: 'POST' }, token));
+  });
+
+  const openInvestigation = async (title: string, id: string) => {
+    setAiView({ title, detail: await call<AiDetail>(`/ai/investigations/${id}`, {}, token) });
+  };
+  const investigate = (inc: Incident) => guard(async () => {
+    const r = await call<{ id: string }>(`/ai/incidents/${inc.id}/investigate`, { method: 'POST' }, token);
+    await openInvestigation(inc.title, r.id);
+  });
+  const lastInvestigation = (inc: Incident) => guard(async () => {
+    const rows = await call<AiRow[]>(`/ai/incidents/${inc.id}/investigations`, {}, token);
+    if (!rows.length) { setNotice(`${inc.title}: no AI investigations yet`); return; }
+    await openInvestigation(inc.title, rows[0].id);
+  });
+  const showAiAudit = () => guard(async () => {
+    if (!aiView) return;
+    const audit = await call<AiAudit[]>(`/ai/investigations/${aiView.detail.investigation.id}/audit`, {}, token);
+    setAiView({ ...aiView, audit });
+  });
+  const decideSql = (index: number, decision: 'approved' | 'rejected') => guard(async () => {
+    if (!aiView) return;
+    const id = aiView.detail.investigation.id;
+    await call(`/ai/investigations/${id}/sql/${index}/decision`, { method: 'POST', body: JSON.stringify({ decision }) }, token);
+    await openInvestigation(aiView.title, id);
+  });
+
+  const aiActive = aiView && (aiView.detail.investigation.status === 'queued' || aiView.detail.investigation.status === 'running');
+  useEffect(() => {
+    if (!aiActive || !aiView) return;
+    const timer = setTimeout(() => guard(() => openInvestigation(aiView.title, aiView.detail.investigation.id)), 2000);
+    return () => clearTimeout(timer);
   });
 
   const viewReplay = (r: Replay) => guard(async () => {
@@ -341,7 +392,9 @@ export default function Home() {
                     <td>{n.title}</td>
                     <td>{nameOf(n.instanceId)}</td>
                     <td>{new Date(n.windowStart).toLocaleString()} to {new Date(n.windowEnd).toLocaleString()}</td>
-                    <td><button onClick={() => showTimeline(n)}>Timeline</button> <button onClick={() => showGraph(n)}>Graph</button> <button onClick={() => showQueries(n)}>Queries</button> <button onClick={() => makeReport(n)}>Report</button></td>
+                    <td><button onClick={() => showTimeline(n)}>Timeline</button> <button onClick={() => showGraph(n)}>Graph</button> <button onClick={() => showQueries(n)}>Queries</button> <button onClick={() => makeReport(n)}>Report</button>{' '}
+                      <button onClick={() => investigate(n)} disabled={!ai?.enabled}>Investigate with AI</button>{' '}
+                      <button onClick={() => lastInvestigation(n)}>Last AI result</button></td>
                   </tr>
                 ))}
               </tbody>
@@ -511,6 +564,70 @@ export default function Home() {
               <ul>{rc.report.report.limitations.map((l, i) => <li key={i}><small>{l}</small></li>)}</ul>
             </section>
           )}
+
+          <p><small>
+            AI copilot: {ai?.enabled ? `${ai.provider} (${ai.model})` : 'off. No AI provider is configured; everything else works without one.'}
+          </small></p>
+
+          {aiView && (() => {
+            const d = aiView.detail, inv = d.investigation, out = d.output;
+            const decided = (i: number) => d.sqlDecisions.find((x) => x.sqlIndex === i);
+            return (
+              <section aria-live="polite">
+                <h3>AI investigation: {aiView.title}</h3>
+                <p role="note"><strong>{d.notice}</strong></p>
+                <p><small>
+                  Status {inv.status}. {inv.provider} {inv.model}. {inv.toolCalls} tool calls, {inv.refusedCalls} refused,{' '}
+                  {inv.inputTokens + inv.outputTokens} tokens.
+                </small></p>
+                {inv.error && <p role="alert">Failed: {inv.error}</p>}
+                {out && (
+                  <>
+                    <p>{out.summary}</p>
+                    <p><small>
+                      Checks outside the model: {out.validation.droppedCitations} citations dropped because the model never retrieved them,{' '}
+                      {out.validation.unsupportedFindings} findings without evidence lowered to low confidence,{' '}
+                      {out.validation.rejectedSql} SQL suggestions rejected.
+                    </small></p>
+                    {out.findings.map((f, i) => (
+                      <div key={i}>
+                        <p>{f.statement} <small>(confidence {f.confidence}{f.supported ? '' : '; NOT backed by retrieved evidence'})</small></p>
+                        <p><small>
+                          Evidence: {f.evidenceIds.map((e) => e.slice(0, 8)).join(', ') || 'none'}
+                          {f.droppedCitations.length ? `. Dropped: ${f.droppedCitations.map((e) => e.slice(0, 8)).join(', ')}` : ''}
+                        </small></p>
+                      </div>
+                    ))}
+                    {out.nextSteps.length > 0 && <><h4>Suggested next steps</h4><ul>{out.nextSteps.map((s, i) => <li key={i}>{s}</li>)}</ul></>}
+                    {out.diagnosticSql.length > 0 && (
+                      <>
+                        <h4>Suggested diagnostic SQL</h4>
+                        <p><small>DBForensics never runs these. Approving one only records that a person reviewed it.</small></p>
+                        {out.diagnosticSql.map((s) => {
+                          const dec = decided(s.index);
+                          return (
+                            <div key={s.index}>
+                              <p><small>{s.purpose}. Review: {s.review} ({s.reviewReason})</small></p>
+                              <pre>{s.sql}</pre>
+                              {dec ? <p><small>Decision: {dec.decision} at {new Date(dec.decidedAt).toLocaleString()}</small></p> : (
+                                <p>
+                                  <button onClick={() => decideSql(s.index, 'approved')} disabled={s.review !== 'proposed'}>Approve</button>{' '}
+                                  <button onClick={() => decideSql(s.index, 'rejected')}>Reject</button>
+                                </p>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </>
+                    )}
+                    {out.caveats.length > 0 && <ul>{out.caveats.map((c, i) => <li key={i}><small>Caveat: {c}</small></li>)}</ul>}
+                  </>
+                )}
+                <button onClick={showAiAudit}>Show audit trail</button>
+                {aiView.audit && <Rows title="AI audit trail" rows={aiView.audit.map((a) => ({ at: new Date(a.at).toLocaleTimeString(), kind: a.kind, detail: a.detailJson }))} />}
+              </section>
+            );
+          })()}
 
           <h2>Replays</h2>
           <p><small>
