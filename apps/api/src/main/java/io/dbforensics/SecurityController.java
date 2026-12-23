@@ -19,10 +19,12 @@ class SecurityController {
     private final Policy policy;
     private final Props props;
     private final ScopedDataSource scoped;
+    private final EvidenceRetention retention;
 
     SecurityController(JdbcClient db, Tenants tenants, SecurityLog security, CredentialCipher cipher, Policy policy, Props props,
-                       ScopedDataSource scoped) {
+                       ScopedDataSource scoped, EvidenceRetention retention) {
         this.scoped = scoped;
+        this.retention = retention;
         this.db = db;
         this.tenants = tenants;
         this.security = security;
@@ -58,6 +60,7 @@ class SecurityController {
         var iso = scoped.enforcement();
         out.put("tenantIsolation", Map.of("rowLevelSecurity", iso.enforced(), "restrictedRole", iso.appRole(),
             "restrictedLogin", iso.loginRestricted(), "detail", iso.detail()));
+        out.put("evidenceRetention", retention.statusMap(org));
         out.put("loginLockout", Map.of("failures", AuthController.MAX_FAILURES, "windowMinutes", AuthController.LOCKOUT.toMinutes()));
         return out;
     }

@@ -88,6 +88,7 @@ spec:
               valueFrom: { secretKeyRef: { name: {{ $secret }}, key: ANTHROPIC_API_KEY, optional: true } }
             - { name: DBF_ALLOW_PRIVATE_TARGETS, value: {{ .Values.api.allowPrivateTargets | quote }} }
             - { name: DBF_COLLECT_INTERVAL_MS, value: {{ .Values.api.collectIntervalMs | quote }} }
+            - { name: DBF_EVIDENCE_RETENTION_DAYS, value: {{ int .Values.api.evidenceRetentionDays | quote }} }
             - { name: DBF_AI_PROVIDER, value: {{ .Values.api.ai.provider | quote }} }
             - { name: DBF_AI_MODEL, value: {{ .Values.api.ai.model | quote }} }
             - { name: DBF_AI_EFFORT, value: {{ .Values.api.ai.effort | quote }} }

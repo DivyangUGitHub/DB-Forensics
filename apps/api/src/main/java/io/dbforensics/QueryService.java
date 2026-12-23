@@ -68,7 +68,7 @@ class QueryService {
             cross join lateral jsonb_path_query(e.payload_json::jsonb -> 'plan', 'strict $.** ? (exists(@."Node Type"))')
                  with ordinality as x(node, n)
             where e.instance_id = :i and e.org_id = :o and e.event_type = 'plan' and e.observed_at <= :u
-            group by e.id
+            group by e.id, e.collected_at
             order by e.observed_at desc limit 200""")
             .param("i", instance).param("o", org).param("u", until).query(P.class).list().stream()
             .map(p -> new RootCause.PlanCapture(p.id(), p.observedAt().toInstant(), p.queryId(), p.shape())).toList();

@@ -88,6 +88,28 @@ have gaps; the product records gaps, it does not fill them.
 3. Raise `api.resources.limits.memory` (the heap follows), or add replicas. The JVM exits on `OutOfMemoryError` and
    Kubernetes restarts the pod; collection resumes on the next interval.
 
+## Evidence retention
+
+Evidence is stored in one PostgreSQL partition per month of collection (`evidence_yYYYYmMM`). The API creates partitions
+two months ahead at start and every hour (`DBF_EVIDENCE_MAINTENANCE_INTERVAL_MS`, default one hour). If that has not run for
+two months, new evidence cannot be stored and collection fails with "no partition of relation evidence found".
+
+- **Set the period**: `DBF_EVIDENCE_RETENTION_DAYS` (Helm `api.evidenceRetentionDays`), 0 to keep everything (the default).
+  It is applied by Flyway as the database owner when the API starts, so changing it needs a restart. The API's own database
+  role can read the period but not change it.
+- **What is removed**: a whole month once its last day is older than the period. Before the month is dropped, the last
+  removed record of each instance is copied into `evidence_checkpoints`, and an `EVIDENCE_EXPIRED` event (instance, last
+  removed sequence number, its hash, record count) goes into the organisation's security log. `GET .../evidence/verify` then
+  checks the remaining chain from that checkpoint and reports `prunedThroughSeq`.
+- **What is held**: a month that overlaps any incident window (with a day of margin) is kept, and so are all newer months,
+  because removing a later month while keeping an earlier one would cut a chain in the middle.
+- **Check it**: `GET /api/v1/security/status` shows `evidenceRetention` (period, partition count, oldest and newest
+  partition, this organisation's checkpoint count).
+
+Upgrading from a version before migration V10 converts the existing table once, inside the migration: rows are copied into
+monthly partitions and their `collected_at` is made strictly increasing along each chain (it is not part of the hash). Take a
+backup first; the copy needs about as much free disk space as the evidence table.
+
 ## Backup and restore
 
 ### What is backed up

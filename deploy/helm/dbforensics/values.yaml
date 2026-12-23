@@ -26,6 +26,9 @@ api:
   # Allow registering monitored databases on private addresses (RFC 1918, cluster-internal). Off: only public targets.
   allowPrivateTargets: false
   collectIntervalMs: 15000
+  # Days of evidence to keep; 0 keeps everything. Whole months are removed once older than this, after a checkpoint
+  # keeps each chain verifiable. Months overlapping an incident are kept.
+  evidenceRetentionDays: 0
   ai:
     provider: none     # "anthropic" sends incident evidence to Anthropic's paid API; needs ANTHROPIC_API_KEY in the Secret
     model: claude-opus-5-5

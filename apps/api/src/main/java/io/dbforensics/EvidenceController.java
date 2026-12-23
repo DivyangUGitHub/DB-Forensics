@@ -90,6 +90,7 @@ class EvidenceController {
         var v = evidence.verify(tenants.org(a), id);
         var out = new LinkedHashMap<String, Object>();
         out.put("ok", v.ok()); out.put("records", v.records());
+        if (v.prunedThroughSeq() != null) out.put("prunedThroughSeq", v.prunedThroughSeq());
         if (v.ok()) out.put("headHash", v.headHash());
         else { out.put("brokenAtSeq", v.brokenAtSeq()); out.put("problem", v.problem()); }
         return out;

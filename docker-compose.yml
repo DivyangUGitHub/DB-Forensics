@@ -76,6 +76,7 @@ services:
       # Phase 9. Rotation: put the old value in *_PREVIOUS and a new one in the main variable, then restart.
       DBF_JWT_SECRET_PREVIOUS: ${DBF_JWT_SECRET_PREVIOUS:-}
       DBF_ENCRYPTION_KEYS_PREVIOUS: ${DBF_ENCRYPTION_KEYS_PREVIOUS:-}
+      DBF_EVIDENCE_RETENTION_DAYS: ${DBF_EVIDENCE_RETENTION_DAYS:-0}   # 0 keeps all evidence; see docs/operations.md
       DBF_POLICY_ENGINE: ${DBF_POLICY_ENGINE:-builtin}   # "opa" needs: docker compose --profile opa up
       DBF_OPA_URL: http://opa:8181
     networks: [default, replay]

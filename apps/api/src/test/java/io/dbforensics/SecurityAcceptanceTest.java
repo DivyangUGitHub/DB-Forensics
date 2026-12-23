@@ -83,6 +83,10 @@ class SecurityAcceptanceTest {
     @Autowired javax.sql.DataSource dataSource;
     @Autowired SecretRotation rotation;
     @Autowired CollectorJob collectorJob;
+    @Autowired EvidenceService evidence;
+    @Autowired EvidenceRetention retention;
+    @Autowired CredentialCipher cipher;
+    @Autowired SecurityLog securityLog;
     @Value("${local.management.port}") int managementPort;
     @Autowired @org.springframework.beans.factory.annotation.Qualifier("requestMappingHandlerMapping")
     RequestMappingHandlerMapping mappings;
@@ -206,6 +210,106 @@ class SecurityAcceptanceTest {
                     || e.getMessage().contains("does not exist"), sql + ": " + e.getMessage());
             }
         }
+    }
+
+    /**
+     * Retention removes whole months older than the period, but only after checkpointing each instance's last removed record;
+     * the remaining chain verifies from the checkpoint, collection continues it, and a month that overlaps an incident is held.
+     */
+    @Test
+    void evidenceRetentionKeepsTheChainVerifiable() throws Exception {
+        UUID org = UUID.randomUUID(), inst = UUID.randomUUID(), user = UUID.randomUUID(), incident = UUID.randomUUID();
+        java.time.OffsetDateTime oldMonth;
+        try (var c = DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword()); var st = c.createStatement()) {
+            st.execute("select set_config('dbf.org', '*', false)");
+            st.execute("insert into organisations(id, name) values ('" + org + "', 'retention')");
+            st.execute("insert into users(id, email, password_hash, org_id, role) values ('" + user + "', 'ret@sec.test', 'x', '"
+                + org + "', 'ORGANISATION_ADMIN')");
+            try (var ps = c.prepareStatement("insert into db_instances(id, org_id, name, host, port, database, username, password_enc, sslmode) "
+                    + "values (?, ?, 'ret', 'localhost', 5432, 'x', 'x', ?, 'disable')")) {
+                ps.setObject(1, inst); ps.setObject(2, org); ps.setString(3, cipher.encrypt("unused-password"));
+                ps.executeUpdate();
+            }
+            try (var rs = st.executeQuery("select date_trunc('month', now(), 'UTC') - interval '4 months'")) {
+                rs.next();
+                oldMonth = rs.getObject(1, java.time.OffsetDateTime.class);
+            }
+            st.execute("select evidence_ensure_partitions('" + oldMonth + "', 2)");
+            // Three records collected four months ago, chained exactly as EvidenceService would.
+            String prev = EvidenceChain.GENESIS;
+            try (var ps = c.prepareStatement("insert into evidence(org_id, instance_id, seq, event_type, observed_at, collected_at, source, "
+                    + "schema_version, payload_json, payload_sha256, prev_hash, hash) values (?, ?, ?, 'snapshot', ?, ?, 'test', 1, ?, ?, ?, ?)")) {
+                for (int seq = 1; seq <= 3; seq++) {
+                    var at = oldMonth.plusDays(1).plusMinutes(seq);
+                    String json = "{\"n\":" + seq + "}", sha = EvidenceChain.sha256Hex(json);
+                    String hash = EvidenceChain.recordHash(prev, inst.toString(), seq, "snapshot", at.toInstant().toString(), 1, sha);
+                    ps.setObject(1, org); ps.setObject(2, inst); ps.setLong(3, seq); ps.setObject(4, at); ps.setObject(5, at);
+                    ps.setString(6, json); ps.setString(7, sha); ps.setString(8, prev); ps.setString(9, hash);
+                    ps.executeUpdate();
+                    prev = hash;
+                }
+            }
+            // An incident over those days holds the month.
+            st.execute("insert into incidents(id, org_id, instance_id, title, window_start, window_end, created_by) values ('" + incident
+                + "', '" + org + "', '" + inst + "', 'hold', '" + oldMonth.plusDays(1) + "', '" + oldMonth.plusDays(2) + "', '" + user + "')");
+            st.execute("update evidence_policy set retention_days = 30");
+        }
+        // Two more through the production path: the chain continues and collection time keeps increasing.
+        for (int i = 0; i < 2; i++) {
+            int n = i;
+            DbScope.asOrg(org, () -> evidence.record(org, inst, "snapshot",
+                Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS), "test", Map.<String, Object>of("live", n)));
+        }
+        var before = DbScope.asOrg(org, () -> evidence.verify(org, inst));
+        assertTrue(before.ok() && before.records() == 5 && before.prunedThroughSeq() == null, before.toString());
+
+        assertTrue(retention.run().stream().noneMatch(r -> r.instanceId().equals(inst)), "held by the incident");
+        assertEquals(5, DbScope.asOrg(org, () -> evidence.verify(org, inst)).records());
+
+        try (var c = DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword()); var st = c.createStatement()) {
+            st.execute("select set_config('dbf.org', '*', false)");
+            st.execute("delete from incidents where id = '" + incident + "'");
+        }
+        var removed = retention.run().stream().filter(r -> r.instanceId().equals(inst)).toList();
+        assertEquals(1, removed.size(), removed.toString());
+        assertEquals(3, removed.getFirst().seq());
+        assertEquals(3, removed.getFirst().removed());
+
+        var after = DbScope.asOrg(org, () -> evidence.verify(org, inst));
+        assertTrue(after.ok() && after.records() == 2 && Long.valueOf(3).equals(after.prunedThroughSeq()), after.toString());
+        assertEquals(before.headHash(), after.headHash(), "the head is unchanged");
+        String part = "evidence_y" + oldMonth.getYear() + "m" + String.format("%02d", oldMonth.getMonthValue());
+        assertEquals(null, DbScope.asSystem(() -> db.sql("select to_regclass(:p)::text").param("p", part).query(String.class).optional().orElse(null)),
+            "the month partition is gone");
+        assertTrue(DbScope.asOrg(org, () -> securityLog.list(org, 50)).stream().anyMatch(e -> e.kind().equals("EVIDENCE_EXPIRED")));
+        assertTrue(DbScope.asOrg(org, () -> securityLog.verify(org)).ok(), "the security chain, now holding the checkpoint, verifies");
+
+        var next = DbScope.asOrg(org, () -> evidence.record(org, inst, "snapshot",
+            Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS), "test", Map.<String, Object>of("live", 2)));
+        assertEquals(6, next.seq());
+        assertTrue(DbScope.asOrg(org, () -> evidence.verify(org, inst)).ok());
+
+        // The application role can neither shorten retention nor write or edit checkpoints.
+        for (String sql : List.of("update evidence_policy set retention_days = 1",
+                                  "insert into evidence_checkpoints(org_id, instance_id, seq, hash, removed, partition) "
+                                      + "values ('" + org + "', '" + inst + "', 5, 'x', 1, 'p')",
+                                  "drop table evidence_y" + oldMonth.plusMonths(4).getYear() + "m"
+                                      + String.format("%02d", oldMonth.plusMonths(4).getMonthValue()))) {
+            var e = assertThrows(org.springframework.dao.DataAccessException.class, () -> DbScope.asSystem(() -> db.sql(sql).update()), sql);
+            String why = String.valueOf(e.getMostSpecificCause().getMessage());
+            assertTrue(why.contains("permission denied") || why.contains("must be owner"), sql + ": " + why);
+        }
+        // Even the owner cannot edit a checkpoint, and a forged newer checkpoint breaks verification.
+        try (var c = DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword()); var st = c.createStatement()) {
+            st.execute("select set_config('dbf.org', '*', false)");
+            var e = assertThrows(java.sql.SQLException.class, () -> st.execute("update evidence_checkpoints set hash = 'x'"));
+            assertTrue(e.getMessage().contains("append-only"), e.getMessage());
+            st.execute("insert into evidence_checkpoints(org_id, instance_id, seq, hash, removed, partition) values ('" + org + "', '"
+                + inst + "', 4, '" + "f".repeat(64) + "', 1, 'forged')");
+        }
+        var forged = DbScope.asOrg(org, () -> evidence.verify(org, inst));
+        assertFalse(forged.ok(), forged.toString());
+        assertEquals(5L, forged.brokenAtSeq());
     }
 
     /** TOTP sign-in, one-time use of codes, rotating refresh tokens with reuse detection, logout, and the body size cap. */

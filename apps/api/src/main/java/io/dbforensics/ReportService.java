@@ -56,7 +56,7 @@ class ReportService {
         if (w == null) return null;
 
         var v = evidence.verify(org, w.instanceId());
-        var integrity = new RootCause.Integrity(v.ok(), v.records(), v.brokenAtSeq(), v.problem());
+        var integrity = new RootCause.Integrity(v.ok(), (int) Math.min(v.records(), Integer.MAX_VALUE), v.brokenAtSeq(), v.problem());
 
         List<Snap> snaps = db.sql("""
             select e.id, e.seq, e.observed_at, e.hash,

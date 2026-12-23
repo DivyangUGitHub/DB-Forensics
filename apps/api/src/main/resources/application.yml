@@ -6,6 +6,10 @@ spring:
     password: ${DB_PASSWORD}
     hikari:
       maximum-pool-size: 10
+  flyway:
+    placeholders:
+      # Days of evidence to keep; 0 keeps everything. Applied by db/migration/afterMigrate.sql as the owner.
+      evidenceRetentionDays: ${DBF_EVIDENCE_RETENTION_DAYS:0}
 management:
   # Health and metrics on their own port, which is never routed from outside (Service/NetworkPolicy in the Helm chart).
   server.port: ${MANAGEMENT_PORT:8081}
