@@ -29,6 +29,50 @@ jobs:
         working-directory: apps/web
       - run: npm run build
         working-directory: apps/web
+      - name: Theme colours meet WCAG 2.2 AA contrast (light and dark)
+        run: node scripts/check-contrast.mjs
+        working-directory: apps/web
+
+  # Browser tests against the real stack (compose: API, web, metadata, target and replay databases), no mocks: sign-up,
+  # sessions and the refresh cookie, two-step sign-in with real TOTP codes, CSP and CSRF, axe WCAG 2.2 AA in light and
+  # dark, keyboard, and reflow at 320 px.
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Throwaway secrets for this run
+        run: |
+          r() { openssl rand -hex 24; }
+          cat > .env <<ENV
+          META_DB_PASSWORD=$(r)
+          META_APP_DB_PASSWORD=$(r)
+          TARGET_DB_PASSWORD=$(r)
+          MONITOR_DB_PASSWORD=$(r)
+          DBF_JWT_SECRET=$(openssl rand -base64 48 | tr -d '\n')
+          DBF_ENCRYPTION_KEY=$(openssl rand -base64 32)
+          REPLAY_DB_PASSWORD=$(r)
+          REPLAY_ROLE_PASSWORD=$(r)
+          ENV
+      - name: Start the stack
+        run: |
+          docker compose up -d --build --wait api
+          docker compose up -d web
+          for _ in $(seq 1 60); do curl -fsS http://127.0.0.1:3000/healthz >/dev/null && break; sleep 2; done
+          curl -fsS http://127.0.0.1:3000/healthz
+      - uses: actions/setup-node@v4
+        with: { node-version: '22', cache: npm, cache-dependency-path: apps/web/package-lock.json }
+      - run: npm ci
+        working-directory: apps/web
+      - run: npx playwright install --with-deps chromium
+        working-directory: apps/web
+      - run: npx playwright test
+        working-directory: apps/web
+        env: { E2E_BASE_URL: 'http://127.0.0.1:3000' }
+      - if: failure()
+        run: docker compose logs --no-color api web | tail -300
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with: { name: playwright-report, path: apps/web/playwright-report, retention-days: 7 }
 
   # Fails on a committed secret anywhere in history, a HIGH/CRITICAL dependency vulnerability with a known fix, a Dockerfile
   # or chart misconfiguration, or a high npm advisory. Scanner versions are pinned so a new release cannot change the gate.

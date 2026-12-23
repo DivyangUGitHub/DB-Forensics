@@ -122,8 +122,15 @@ superuser roles. Every instance query is scoped to the caller's organisation, re
     [docs/operations.md](docs/operations.md), which also has the backup/restore procedure and measured restore time.
   - The web app forwards `/api/*` to the API at run time (`API_URL`), so one image works in every environment; it sets
     `nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`.
+  - Dashboard (Next.js, Tailwind CSS 4, shadcn/ui on Radix, TanStack Query, Recharts): overview, instances (health, collectors,
+    credential rotation, chain verification, live activity), incidents (timeline as three small-multiple charts with a data
+    table view, blocking tree, query changes and plans, reports, AI), replays, security (members, service accounts, security
+    log) and account (two-step sign-in). Sign-in keeps the refresh token in an httpOnly `SameSite=Strict` cookie and the
+    access token in memory only. Light and dark follow the system; colour pairs are checked for WCAG 2.2 AA contrast by
+    `apps/web/scripts/check-contrast.mjs`.
   - Load test `deploy/loadtest/api.js` (k6); results from a single-node test cluster in [docs/operations.md](docs/operations.md#capacity).
-  - CI (`.github/workflows/ci.yml`): API tests, web type check and build, OPA policy tests, alert rule check, Helm lint/render,
+  - CI (`.github/workflows/ci.yml`): API tests, web type check, build and contrast check, Playwright browser tests against the
+    compose stack, OPA policy tests, alert rule check, Helm lint/render,
     install into a kind cluster with `helm test`, images to GHCR on `main`, and a deploy job that stays off until configured.
 
 ## Run it
@@ -145,6 +152,18 @@ Without a local Java 25 / Maven (from `apps/api`, Docker Desktop):
 docker run --rm -v "$PWD:/src" -v m2cache:/root/.m2 -v /var/run/docker.sock:/var/run/docker.sock \
   -e TESTCONTAINERS_HOST_OVERRIDE=host.docker.internal -w /src maven:3.9-eclipse-temurin-25 mvn -B verify
 ```
+Browser tests (Playwright, against a running stack; from `apps/web`):
+```
+docker compose up -d --build
+npx playwright install chromium   # once
+npx playwright test               # E2E_BASE_URL defaults to http://127.0.0.1:3000
+```
+They cover sign-up, the refresh cookie across reloads, sign-out, two-step sign-in with real TOTP codes (including a refused
+replay), CSP nonces and headers, CSRF on the session endpoints, axe WCAG 2.2 AA scans of every page in light and dark,
+keyboard skip link and focus, and reflow at 320 px. Set `E2E_EMAIL`, `E2E_PASSWORD` and `E2E_INCIDENT_ID` to also scan an
+incident with evidence (charts, lock tree, queries, report). axe finds only part of accessibility problems; no manual
+screen-reader pass has been done.
+
 **Capture plan** needs the monitoring role to have `SELECT` on the tables a query reads (EXPLAIN checks the same privileges as the
 statement). Grant read-only access only; without it the API answers 422 and says so.
 
@@ -190,11 +209,13 @@ privileges. The requirements, and the test behind each one, are in [docs/securit
   invented citations, destructive SQL). No real model has been run against them in this repository and no injection evaluation
   against a real model exists. Tool permissions within an investigation are code; who may start or approve one is role policy
   (Phase 9). There are no spending limits beyond the per-run budget.
-- Not built yet: retention policy, redaction metadata, event types other than `snapshot`, incident auto-detection.
+- Retention (`DBF_EVIDENCE_RETENTION_DAYS`, default 0 = keep everything) removes whole months of evidence, so up to a month
+  more than the period is kept; months overlapping an incident are kept, and while one is held newer months wait too.
+  See [operations.md](docs/operations.md#evidence-retention).
+- Not built yet: redaction metadata, event types other than `snapshot`, incident auto-detection.
 
 ## Known gaps (read before a production deployment)
-- TOTP MFA and rotating refresh tokens exist in the API, but the web page does not use them yet (no MFA screen; it signs in
-  again when the 15-minute token expires). No MFA recovery codes, SSO or invitation emails; open self-registration (a new
+- No MFA recovery codes, SSO or invitation emails; open self-registration (a new
   account can do nothing until it joins or creates an organisation). Login lockout is per email, slowed by per-address limits.
 - Tenant isolation is enforced twice: in every query and by PostgreSQL row-level security under a restricted login role. An
   existing database from before migration V8 needs the `dbf_app` and `dbf_api` roles created once ([deployment.md](docs/deployment.md)).
