@@ -1,19 +1,138 @@
 name: ci
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
 jobs:
   api:
-    runs-on: ubuntu-latest   # Docker is preinstalled, which the Testcontainers test needs
+    runs-on: ubuntu-latest   # Docker is preinstalled, which the Testcontainers tests need (postgres, OPA)
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: '25', cache: maven }
       - run: mvn -B verify
         working-directory: apps/api
+
   web:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: '22', cache: npm, cache-dependency-path: apps/web/package-lock.json }
-      - run: npm ci && npm run build
+      - run: npm ci
         working-directory: apps/web
+      - run: npx tsc --noEmit
+        working-directory: apps/web
+      - run: npm run build
+        working-directory: apps/web
+
+  policy-and-chart:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Chart policy copy matches the API's policy
+        run: |
+          for f in authz.rego data.json; do
+            diff apps/api/src/main/resources/policy/$f deploy/helm/dbforensics/files/policy/$f
+          done
+      - name: OPA policy tests
+        run: docker run --rm -v "$PWD/apps/api/src/main/resources/policy:/p:ro" openpolicyagent/opa:1.23.3 test /p -v
+      - name: Alert rules are valid
+        run: docker run --rm -v "$PWD/deploy/helm/dbforensics/files:/f:ro" --entrypoint promtool prom/prometheus:v3.5.0 check rules /f/alerts.yaml
+      - uses: azure/setup-helm@v4
+        with: { version: v3.18.4 }
+      - name: helm lint and render every optional part
+        run: |
+          helm lint --strict deploy/helm/dbforensics --set existingSecret=x
+          helm template t deploy/helm/dbforensics --set existingSecret=x > /dev/null
+          helm template t deploy/helm/dbforensics --set existingSecret=x --set policy.engine=opa \
+            --set ingress.enabled=true --set autoscaling.enabled=true \
+            --set metrics.serviceMonitor.enabled=true --set metrics.prometheusRule.enabled=true > /dev/null
+          helm template t deploy/helm/dbforensics --set existingSecret=x --set postgresql.enabled=false \
+            --set database.url='jdbc:postgresql://db.example:5432/dbforensics?sslmode=verify-full' > /dev/null
+
+  # Installs the chart into a throwaway kind cluster from the images built in this run and runs `helm test`:
+  # the "clean environment deploys with the documented steps" check of docs/deployment.md.
+  deploy-test:
+    needs: [api, web, policy-and-chart]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: helm/kind-action@v1
+        with: { cluster_name: dbf }
+      - uses: azure/setup-helm@v4
+        with: { version: v3.18.4 }
+      - name: Build and load images
+        run: |
+          docker build -t dbforensics-api:ci apps/api
+          docker build -t dbforensics-web:ci apps/web
+          kind load docker-image dbforensics-api:ci dbforensics-web:ci --name dbf
+      - name: Install
+        run: |
+          kubectl create namespace dbforensics
+          kubectl -n dbforensics create secret generic dbforensics-secrets \
+            --from-literal=DB_PASSWORD="$(openssl rand -hex 24)" \
+            --from-literal=DBF_JWT_SECRET="$(openssl rand -base64 48)" \
+            --from-literal=DBF_ENCRYPTION_KEY="$(openssl rand -base64 32)"
+          helm install dbf deploy/helm/dbforensics -n dbforensics --wait --timeout 10m \
+            --set existingSecret=dbforensics-secrets \
+            --set image.api.tag=ci --set image.web.tag=ci --set policy.engine=opa
+      - run: helm test dbf -n dbforensics --logs
+      - if: failure()
+        run: |
+          kubectl -n dbforensics get pods -o wide
+          kubectl -n dbforensics describe pods | tail -n 200
+          kubectl -n dbforensics logs -l app.kubernetes.io/component=api --all-containers --tail=200
+
+  # main only: push images to GitHub Container Registry, tagged with the commit.
+  images:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [deploy-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with: { registry: ghcr.io, username: '${{ github.actor }}', password: '${{ secrets.GITHUB_TOKEN }}' }
+      - name: Image names (lower case, as the registry requires)
+        run: echo "REPO=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+      - uses: docker/build-push-action@v6
+        with: { context: apps/api, push: true, tags: '${{ env.REPO }}/dbforensics-api:${{ github.sha }}' }
+      - uses: docker/build-push-action@v6
+        with: { context: apps/web, push: true, tags: '${{ env.REPO }}/dbforensics-web:${{ github.sha }}' }
+
+  # Off until configured: set the repository variable DEPLOY_ENABLED=true, create a GitHub environment named
+  # "production" (add required reviewers there to make every deploy wait for approval), and store in it the secret
+  # KUBECONFIG (a kubeconfig for a deploy-only service account) and the variables NAMESPACE and VALUES_FILE
+  # (a values file in this repository, e.g. deploy/helm/values-production.yaml, that you write; see docs/deployment.md).
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    needs: [images]
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with: { version: v3.18.4 }
+      - name: helm upgrade
+        env:
+          KUBECONFIG_DATA: ${{ secrets.KUBECONFIG }}
+          NAMESPACE: ${{ vars.NAMESPACE }}
+          VALUES_FILE: ${{ vars.VALUES_FILE }}
+        run: |
+          umask 077
+          printf '%s' "$KUBECONFIG_DATA" > "$RUNNER_TEMP/kubeconfig"
+          export KUBECONFIG="$RUNNER_TEMP/kubeconfig"
+          REPO="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}"
+          helm upgrade --install dbf deploy/helm/dbforensics -n "$NAMESPACE" -f "$VALUES_FILE" \
+            --set image.api.repository="$REPO/dbforensics-api" --set image.api.tag="$GITHUB_SHA" \
+            --set image.web.repository="$REPO/dbforensics-web" --set image.web.tag="$GITHUB_SHA" \
+            --wait --timeout 10m --atomic
+          helm test dbf -n "$NAMESPACE"

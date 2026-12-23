@@ -30,6 +30,8 @@ class Config {
             .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(a -> a
                 .requestMatchers("/api/v1/auth/**", "/actuator/health/**").permitAll()
+                // Metrics are served only on the management port, which is not exposed outside the cluster.
+                .requestMatchers("/actuator/prometheus").permitAll()
                 .anyRequest().authenticated())
             .oauth2ResourceServer(o -> o.jwt(Customizer.withDefaults()))
             .build();

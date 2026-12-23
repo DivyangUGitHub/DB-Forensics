@@ -1,0 +1,147 @@
+{{- if .Values.postgresql.enabled }}
+{{- $name := printf "%s-postgresql" (include "dbf.fullname" .) -}}
+{{- $secret := include "dbf.secret" . -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels: {{- include "dbf.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgresql
+spec:
+  serviceName: {{ $name }}
+  replicas: 1
+  selector:
+    matchLabels: {{- include "dbf.selector" (dict "root" . "component" "postgresql") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "dbf.labels" . | nindent 8 }}
+        app.kubernetes.io/component: postgresql
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- include "dbf.podSecurity" . | nindent 8 }}
+        runAsUser: 999    # the postgres image's postgres user
+        runAsGroup: 999
+        fsGroup: 999
+      containers:
+        - name: postgresql
+          image: {{ .Values.postgresql.image }}
+          ports:
+            - { name: postgresql, containerPort: 5432 }
+          env:
+            - { name: POSTGRES_DB, value: dbforensics }
+            - { name: POSTGRES_USER, value: {{ .Values.database.user | quote }} }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: DB_PASSWORD } }
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", {{ .Values.database.user | quote }}, "-d", "dbforensics"] }
+            periodSeconds: 5
+          livenessProbe:
+            exec: { command: ["pg_isready", "-U", {{ .Values.database.user | quote }}, "-d", "dbforensics"] }
+            periodSeconds: 15
+            failureThreshold: 6
+          resources: {{- toYaml .Values.postgresql.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: [ALL] }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: run, mountPath: /var/run/postgresql }
+            {{- if .Values.backup.enabled }}
+            # Not used by PostgreSQL: mounted so the backup volume binds with this pod, on its node.
+            - { name: backups, mountPath: /backups, readOnly: true }
+            {{- end }}
+      volumes:
+        - name: run
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.postgresql.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources: { requests: { storage: {{ .Values.postgresql.storage }} } }
+    {{- if .Values.backup.enabled }}
+    # Created by the StatefulSet controller (kept when the release is uninstalled), so it survives like the data.
+    - metadata: { name: backups }
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.backup.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources: { requests: { storage: {{ .Values.backup.storage }} } }
+    {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{- include "dbf.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgresql
+spec:
+  selector: {{- include "dbf.selector" (dict "root" . "component" "postgresql") | nindent 4 }}
+  ports:
+    - { name: postgresql, port: 5432, targetPort: postgresql }
+{{- if .Values.backup.enabled }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}-backup
+  labels: {{- include "dbf.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  schedule: {{ .Values.backup.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels: {{- include "dbf.labels" . | nindent 12 }}
+            app.kubernetes.io/component: backup
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          # The backup volume is ReadWriteOnce: run on the database pod's node.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels: {{- include "dbf.selector" (dict "root" . "component" "postgresql") | nindent 22 }}
+          securityContext:
+            {{- include "dbf.podSecurity" . | nindent 12 }}
+            runAsUser: 999
+            runAsGroup: 999
+            fsGroup: 999
+          containers:
+            - name: backup
+              image: {{ .Values.postgresql.image }}
+              env:
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: {{ $secret }}, key: DB_PASSWORD } }
+              command: ["bash", "-ec"]
+              args:
+                - |
+                  # A new pod can take a few seconds to be admitted by network policy.
+                  for i in $(seq 1 30); do pg_isready -h {{ $name }} -U {{ .Values.database.user }} -d dbforensics -q && break; sleep 2; done
+                  f=/backups/dbforensics-$(date -u +%Y%m%dT%H%M%SZ).dump
+                  pg_dump -h {{ $name }} -U {{ .Values.database.user }} -d dbforensics --format=custom --no-owner --file="$f.partial"
+                  pg_restore --list "$f.partial" > /dev/null    # an unreadable dump is not a backup
+                  mv "$f.partial" "$f"
+                  sha256sum "$f" > "$f.sha256"
+                  find /backups -name 'dbforensics-*.dump*' -mtime +{{ .Values.backup.keepDays }} -delete
+                  ls -l /backups
+              securityContext: {{- include "dbf.containerSecurity" . | nindent 16 }}
+              volumeMounts:
+                - { name: backups, mountPath: /backups }
+          volumes:
+            - name: backups
+              persistentVolumeClaim: { claimName: backups-{{ $name }}-0 }
+{{- end }}
+{{- end }}

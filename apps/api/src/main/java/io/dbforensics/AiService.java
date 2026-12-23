@@ -10,8 +10,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.boot.context.event.ApplicationReadyEvent;
-import org.springframework.context.event.EventListener;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -52,11 +50,14 @@ class AiService {
         this.db = db; this.provider = provider; this.reports = reports; this.locks = locks; this.queries = queries;
     }
 
-    /** Investigations interrupted by a restart cannot resume; say so rather than leave them running forever. */
-    @EventListener(ApplicationReadyEvent.class)
+    /**
+     * Investigations interrupted by a restart cannot resume; say so rather than leave them running forever. Only runs
+     * older than any budgeted run could take are failed, so a replica starting up never fails another replica's live run.
+     */
+    @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 60_000, initialDelay = 10_000)
     void markInterrupted() {
-        db.sql("update ai_investigations set status = 'failed', error = 'interrupted by a restart', finished_at = now() "
-            + "where status in ('queued', 'running')").update();
+        db.sql("update ai_investigations set status = 'failed', error = 'interrupted (for example by a restart)', finished_at = now() "
+            + "where status in ('queued', 'running') and created_at < now() - interval '30 minutes'").update();
     }
 
     Map<String, Object> status() {

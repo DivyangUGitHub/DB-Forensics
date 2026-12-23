@@ -69,11 +69,15 @@ class SecurityAcceptanceTest {
         r.add("dbf.allow-private-targets", () -> "true");
         r.add("dbf.policy.engine", () -> "opa");
         r.add("dbf.policy.opa-url", () -> OpaPolicyTest.url(opa));
+        // Scheduled collection is driven by hand below; a long interval keeps the background tick out of the way.
+        r.add("dbf.collect-interval-ms", () -> "3600000");
     }
 
     @Value("${local.server.port}") int port;
     @Autowired JdbcClient db;
     @Autowired SecretRotation rotation;
+    @Autowired CollectorJob collectorJob;
+    @Value("${local.management.port}") int managementPort;
     @Autowired @org.springframework.beans.factory.annotation.Qualifier("requestMappingHandlerMapping")
     RequestMappingHandlerMapping mappings;
     final HttpClient http = HttpClient.newHttpClient();
@@ -309,6 +313,28 @@ class SecurityAcceptanceTest {
         assertTrue(send("GET", "/api/v1/security/events/verify", admin, null).body().contains("\"ok\":true"));
 
         backupAndRestore(UUID.fromString(orgId), UUID.fromString(instId));
+
+        // Phase 10, several replicas: the scheduled collector claims an instance per interval, so two ticks (as from two
+        // replicas) store one snapshot, not two.
+        assertEquals(204, send("POST", "/api/v1/instances/" + instId + "/collectors/start", admin, null).statusCode());
+        String countSql = "select count(*) from evidence where instance_id = :i";
+        long before = db.sql(countSql).param("i", UUID.fromString(instId)).query(Long.class).single();
+        Thread t = new Thread(collectorJob::tick);
+        t.start();
+        collectorJob.tick();
+        t.join(30_000);
+        assertEquals(before + 1, db.sql(countSql).param("i", UUID.fromString(instId)).query(Long.class).single());
+
+        // Metrics on the management port (never on the API port), including the security and collector counters.
+        var metrics = http.send(HttpRequest.newBuilder(URI.create("http://localhost:" + managementPort + "/actuator/prometheus")).build(),
+            HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, metrics.statusCode());
+        for (String m : List.of("dbf_security_events_total{kind=\"SECURITY_ALERT\"", "dbf_collections_total{result=\"ok\"",
+            "http_server_requests_seconds_bucket", "hikaricp_connections_active", "jvm_memory_used_bytes"))
+            assertTrue(metrics.body().contains(m), m + " missing from metrics");
+        assertTrue(managementPort != port, "metrics must not share the API port");
+        var onApiPort = send("GET", "/actuator/prometheus", null, null);
+        assertTrue(onApiPort.statusCode() != 200 && !onApiPort.body().contains("jvm_memory"), "metrics are not served on the API port");
     }
 
     String jwt(String secret, String subject) {

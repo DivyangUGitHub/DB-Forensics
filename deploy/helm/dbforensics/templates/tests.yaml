@@ -1,0 +1,45 @@
+# helm test: the web UI answers, it proxies to the API, and the API refuses an unauthenticated call.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "dbf.fullname" . }}-smoke
+  labels: {{- include "dbf.labels" . | nindent 4 }}
+    app.kubernetes.io/component: test
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    {{- include "dbf.podSecurity" . | nindent 4 }}
+    runAsUser: 1000
+  containers:
+    - name: smoke
+      image: "{{ .Values.image.web.repository }}:{{ .Values.image.web.tag | default .Chart.AppVersion }}"
+      imagePullPolicy: {{ .Values.image.web.pullPolicy }}
+      command: ["node", "-e"]
+      args:
+        - |
+          const web = 'http://{{ include "dbf.fullname" . }}-web', api = 'http://{{ include "dbf.fullname" . }}-api:8080';
+          (async () => {
+            // Retries briefly: network policy controllers can take a few seconds to admit a new pod.
+            const check = async (name, url, want) => {
+              let last;
+              for (let i = 0; i < 10; i++) {
+                try {
+                  const r = await fetch(url, { signal: AbortSignal.timeout(3000) });
+                  console.log(name, r.status);
+                  if (r.status === want) return;
+                  last = 'got ' + r.status;
+                } catch (e) { last = String(e.cause?.code ?? e.message); }
+                await new Promise((ok) => setTimeout(ok, 2000));
+              }
+              throw new Error(name + ': expected ' + want + ', ' + last);
+            };
+            await check('web /healthz', web + '/healthz', 200);
+            await check('web page', web + '/', 200);
+            await check('API via web proxy, no token', web + '/api/v1/instances', 401);
+            await check('API direct, no token', api + '/api/v1/instances', 401);
+          })().catch((e) => { console.error(e.message); process.exit(1); });
+      securityContext: {{- include "dbf.containerSecurity" . | nindent 8 }}

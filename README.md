@@ -81,6 +81,20 @@ superuser roles. Every instance query is scoped to the caller's organisation, re
   - mTLS to the metadata database: `scripts/dev-certs.sh` + `docker-compose.tls.yml` (certificate-only authentication,
     `sslmode=verify-full`, `DBF_REQUIRE_DB_TLS` refuses to start otherwise).
   - Backups: `scripts/backup.sh` (pg_dump) and `scripts/restore-check.sh` (restores into a scratch database and compares every table).
+- **Production readiness** (Phase 10):
+  - Helm chart `deploy/helm/dbforensics`: API and web Deployments (2 replicas, resource limits, probes, PodDisruptionBudgets,
+    optional HPA), optional bundled PostgreSQL 18 with a nightly backup CronJob, optional OPA sidecar, Ingress, NetworkPolicies,
+    pods that pass the Kubernetes "restricted" pod security standard. Guide: [docs/deployment.md](docs/deployment.md).
+  - Several API replicas are safe: each scheduled collection is claimed in the database (`collect_claimed_at`), and AI runs are
+    only marked interrupted after 30 minutes without finishing, not when another replica starts.
+  - Metrics for Prometheus on a separate management port (8081): collections, security events, HTTP latency histograms,
+    connection pool, JVM. Eight alert rules (`deploy/helm/dbforensics/files/alerts.yaml`) with runbooks in
+    [docs/operations.md](docs/operations.md), which also has the backup/restore procedure and measured restore time.
+  - The web app forwards `/api/*` to the API at run time (`API_URL`), so one image works in every environment; it sets
+    `nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`.
+  - Load test `deploy/loadtest/api.js` (k6); results from a single-node test cluster in [docs/operations.md](docs/operations.md#capacity).
+  - CI (`.github/workflows/ci.yml`): API tests, web type check and build, OPA policy tests, alert rule check, Helm lint/render,
+    install into a kind cluster with `helm test`, images to GHCR on `main`, and a deploy job that stays off until configured.
 
 ## Run it
 ```
@@ -90,7 +104,7 @@ docker compose up --build
 ```
 Open http://localhost:3000, register, create an organisation, then register the demo target:
 host `target-db`, port `5432`, database `postgres`, user `dbf_monitor`, your `MONITOR_DB_PASSWORD`, sslmode `disable`.
-Health: http://localhost:8080/actuator/health
+Health: `docker compose exec api curl -fsS http://localhost:8081/actuator/health` (the management port is not published).
 
 ## Test
 ```
@@ -124,7 +138,7 @@ statement). Grant read-only access only; without it the API answers 422 and says
   (Phase 9). There are no spending limits beyond the per-run budget.
 - Not built yet: retention policy, redaction metadata, event types other than `snapshot`, incident auto-detection.
 
-## Known gaps (do not deploy to production yet)
+## Known gaps (read before a production deployment)
 - No refresh tokens, MFA, SSO or invitation emails; open self-registration (a new account can do nothing until it joins or
   creates an organisation). Login lockout is per email, so anyone can lock an account for 15 minutes.
 - Tenant isolation is application-level only; PostgreSQL row-level security is not enabled yet.
@@ -134,4 +148,5 @@ statement). Grant read-only access only; without it the API answers 422 and says
   TLS at an ingress or mesh in front of them.
 - DNS rebinding between the SSRF check and the connection is not closed (see `TargetValidator`).
 - Flyway migrations live in `apps/api/src/main/resources/db/migration`, not the top-level `database/` folder.
-- No Kubernetes, Helm, metrics or tracing.
+- No distributed tracing. The bundled PostgreSQL in the Helm chart has no replication; use a managed database in production.
+- The CI workflow has not been run on GitHub yet; its steps were run locally where possible (see docs/deployment.md#verified).

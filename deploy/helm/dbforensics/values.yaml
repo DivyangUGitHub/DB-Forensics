@@ -1,0 +1,110 @@
+# DBForensics Helm values. See docs/deployment.md for a walkthrough.
+
+image:
+  api:
+    repository: dbforensics-api
+    tag: ""            # defaults to the chart appVersion
+    pullPolicy: IfNotPresent
+  web:
+    repository: dbforensics-web
+    tag: ""
+    pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Required. A Secret in the release namespace with these keys:
+#   DB_PASSWORD           metadata database password (also used by the bundled PostgreSQL when enabled)
+#   DBF_JWT_SECRET        32+ bytes
+#   DBF_ENCRYPTION_KEY    32 bytes, base64 (openssl rand -base64 32)
+# Optional keys: DBF_JWT_SECRET_PREVIOUS, DBF_ENCRYPTION_KEYS_PREVIOUS (rotation), ANTHROPIC_API_KEY (AI copilot).
+existingSecret: ""
+
+api:
+  replicas: 2
+  resources:
+    requests: { cpu: 250m, memory: 640Mi }
+    limits: { cpu: "1", memory: 1Gi }
+  # Allow registering monitored databases on private addresses (RFC 1918, cluster-internal). Off: only public targets.
+  allowPrivateTargets: false
+  collectIntervalMs: 15000
+  ai:
+    provider: none     # "anthropic" sends incident evidence to Anthropic's paid API; needs ANTHROPIC_API_KEY in the Secret
+    model: claude-opus-5-5
+    effort: high
+  extraEnv: []
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+web:
+  replicas: 2
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: "1", memory: 256Mi }   # 500m throttled the API proxy at ~50 req/s (docs/operations.md#capacity)
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+# Metadata database. Production: an external, managed PostgreSQL 18 with backups (set postgresql.enabled=false).
+database:
+  # JDBC URL; empty means the bundled PostgreSQL below.
+  url: ""
+  user: dbf
+  # Mutual TLS to the database: a Secret with ca.crt, client.crt and client.pk8 (PKCS#8 DER), mounted at /certs.
+  # Put sslmode=verify-full&sslrootcert=/certs/ca.crt&sslcert=/certs/client.crt&sslkey=/certs/client.pk8 in database.url.
+  tlsSecret: ""
+  requireTls: false    # refuse to start unless database.url verifies the server certificate
+
+# Single-instance PostgreSQL for evaluation and small installs. No replication or failover.
+postgresql:
+  enabled: true
+  image: postgres:18
+  storage: 10Gi
+  storageClass: ""
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { cpu: "1", memory: 1Gi }
+
+# Nightly pg_dump of the bundled PostgreSQL to its own volume (only with postgresql.enabled).
+backup:
+  enabled: true
+  schedule: "0 2 * * *"
+  keepDays: 7
+  storage: 20Gi
+  storageClass: ""
+
+# Authorisation engine. "opa" runs OPA as a sidecar of each API pod, loaded with the chart's policy files.
+policy:
+  engine: builtin
+  opaImage: openpolicyagent/opa:1.23.3
+
+ingress:
+  enabled: false
+  className: ""
+  host: dbforensics.example.com
+  annotations: {}
+  tls: []            # e.g. [{ secretName: dbforensics-tls, hosts: [dbforensics.example.com] }]
+
+networkPolicy:
+  enabled: true
+  # Pods allowed to reach the web UI (the ingress controller). Empty: any pod in the cluster.
+  webFrom: []
+  # Namespaces allowed to scrape metrics on the API management port.
+  metricsNamespaceSelector: {}
+
+podDisruptionBudget:
+  enabled: true
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+
+metrics:
+  serviceMonitor:
+    enabled: false   # needs the Prometheus Operator CRDs
+    interval: 30s
+  prometheusRule:
+    enabled: false

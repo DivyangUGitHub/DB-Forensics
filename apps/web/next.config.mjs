@@ -1,8 +1,15 @@
-// Same-origin proxy to the API: no CORS, and the bearer token never leaves the browser/web origin.
-// rewrites() is evaluated at build time, so API_URL is a Docker build arg.
+// The API is reached through app/api/[...path]/route.ts, which reads API_URL at request time.
 export default {
   output: 'standalone',
-  async rewrites() {
-    return [{ source: '/api/:path*', destination: `${process.env.API_URL ?? 'http://localhost:8080'}/api/:path*` }];
+  poweredByHeader: false,
+  async headers() {
+    return [{
+      source: '/:path*',
+      headers: [
+        { key: 'X-Content-Type-Options', value: 'nosniff' },
+        { key: 'X-Frame-Options', value: 'DENY' },
+        { key: 'Referrer-Policy', value: 'no-referrer' },
+      ],
+    }];
   },
 };

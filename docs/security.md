@@ -60,6 +60,28 @@ The source of truth is `apps/api/src/main/resources/policy/data.json`.
 - **Backups**: `scripts/backup.sh` writes `backups/*.dump` and a SHA-256. Run `scripts/restore-check.sh <dump>` regularly; it
   restores into a scratch database and compares. Store the encryption key apart from the backups.
 
+## Kubernetes deployment
+
+What the Helm chart (`deploy/helm/dbforensics`, guide in [deployment.md](deployment.md)) adds, and how it was checked on k3s v1.34.1:
+
+- **Pod security**: every pod runs as non-root with the `RuntimeDefault` seccomp profile, no privilege escalation, all
+  capabilities dropped and a read-only root filesystem (writable `emptyDir` only where needed); no service-account token is
+  mounted. A server-side dry run of `pod-security.kubernetes.io/enforce=restricted` on the release namespace raised no
+  warnings for any pod (API with OPA sidecar, web, PostgreSQL, backup and test pods).
+- **Network**: NetworkPolicies deny ingress to every pod of the release except web from the ingress controller
+  (`networkPolicy.webFrom`), API port 8080 from web (and the `helm test` pod), API port 8081 (health, metrics) from the
+  namespaces in `networkPolicy.metricsNamespaceSelector`, and PostgreSQL from the API and backup pods. Checked: an unlabelled pod
+  in the same namespace and one in another namespace could not connect to the API; the test pod could. Egress is not restricted,
+  because monitored databases can be anywhere.
+- **Secrets**: the chart only references an existing Secret (`existingSecret`); it never generates or templates secret values.
+  The database client key is mounted with mode 0440.
+- **Metrics** are served only on port 8081, which the ingress never routes (checked: `/actuator/prometheus` through the ingress
+  is 404).
+- **Policy**: with `policy.engine=opa` the sidecar loads the chart's copy of `authz.rego` and `data.json`; CI fails if that copy
+  differs from the API's. The API talks to OPA over localhost inside the pod.
+- Not covered: image signing and admission control, image vulnerability scanning, egress restrictions, a service mesh for TLS
+  between web and API inside the cluster, and Kubernetes RBAC for the people who operate the cluster.
+
 ## Known limits
 
 - The hash chains detect edits made around the database trigger by someone who cannot also recompute the chain. A database
@@ -70,6 +92,6 @@ The source of truth is `apps/api/src/main/resources/policy/data.json`.
 - Lockout is per email (an attacker can lock someone out for 15 minutes); there is no per-IP limit because requests reach the API
   through the web proxy.
 - No MFA, SSO, refresh tokens, KMS, or OIDC federation for workloads. TLS is only on the API to metadata database connection;
-  put TLS termination in front of the web app and inside the cluster (see the Phase 10 deployment guide).
+  terminate TLS at the ingress ([deployment.md](deployment.md)); web to API and API to OPA stay plain HTTP inside the cluster.
 - Row-level security in PostgreSQL is not enabled; tenant isolation relies on the application queries tested above.
 - No external penetration test or dependency vulnerability scan has been run as part of this work.

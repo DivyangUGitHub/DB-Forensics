@@ -1,0 +1,65 @@
+# Prometheus alerting rules for DBForensics. The Helm chart ships them as a PrometheusRule when
+# metrics.prometheusRule.enabled=true; they can also be loaded into any Prometheus as a plain rules file.
+groups:
+  - name: dbforensics
+    rules:
+      - alert: DBForensicsApiDown
+        expr: up{job=~".*dbforensics.*api.*"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "DBForensics API target {{ $labels.instance }} is not being scraped"
+          runbook: "docs/operations.md#api-down"
+      - alert: DBForensicsHighErrorRate
+        expr: |
+          sum(rate(http_server_requests_seconds_count{status=~"5..",uri=~"/api/.*"}[5m]))
+            / clamp_min(sum(rate(http_server_requests_seconds_count{uri=~"/api/.*"}[5m])), 1e-9) > 0.05
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "More than 5% of API requests fail with a server error"
+          runbook: "docs/operations.md#errors"
+      - alert: DBForensicsSlowRequests
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{uri=~"/api/.*"}[5m]))) > 2
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "95th percentile API latency above 2 s"
+          runbook: "docs/operations.md#latency"
+      - alert: DBForensicsCollectionFailing
+        expr: increase(dbf_collections_total{result="failed"}[15m]) > 5
+        for: 0m
+        labels: { severity: warning }
+        annotations:
+          summary: "Scheduled evidence collection keeps failing; incidents will have gaps"
+          runbook: "docs/operations.md#collection"
+      - alert: DBForensicsSecurityAlert
+        expr: increase(dbf_security_events_total{kind="SECURITY_ALERT"}[5m]) > 0
+        for: 0m
+        labels: { severity: warning }
+        annotations:
+          summary: "The security log raised an alert (repeated refusals or a login lockout)"
+          runbook: "docs/security.md#operations"
+      - alert: DBForensicsLoginLockouts
+        expr: sum(increase(dbf_security_events_total{kind="LOGIN_THROTTLED"}[15m])) > 20
+        for: 0m
+        labels: { severity: warning }
+        annotations:
+          summary: "Many locked-out login attempts: possible password guessing"
+          runbook: "docs/security.md#operations"
+      - alert: DBForensicsDbPoolExhausted
+        expr: max(hikaricp_connections_pending) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Requests are waiting for metadata-database connections"
+          runbook: "docs/operations.md#database"
+      - alert: DBForensicsJvmHeapHigh
+        expr: |
+          sum by (pod) (jvm_memory_used_bytes{area="heap"}) / sum by (pod) (jvm_memory_max_bytes{area="heap"} > 0) > 0.9
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "API heap above 90% for 10 minutes on {{ $labels.pod }}"
+          runbook: "docs/operations.md#memory"

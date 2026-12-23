@@ -11,5 +11,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl \
 COPY --from=build /src/target/api.jar /app/api.jar
 USER app
 ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75"
-EXPOSE 8080
+EXPOSE 8080 8081
 ENTRYPOINT ["java", "-jar", "/app/api.jar"]

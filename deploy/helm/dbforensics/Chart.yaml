@@ -1,0 +1,6 @@
+apiVersion: v2
+name: dbforensics
+description: Evidence-first PostgreSQL incident forensics (API, web UI, optional bundled PostgreSQL and OPA).
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

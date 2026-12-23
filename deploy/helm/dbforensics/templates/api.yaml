@@ -1,0 +1,185 @@
+{{- $name := printf "%s-api" (include "dbf.fullname" .) -}}
+{{- $secret := include "dbf.secret" . -}}
+{{- $opa := eq .Values.policy.engine "opa" -}}
+{{- if $opa }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-policy
+  labels: {{- include "dbf.labels" . | nindent 4 }}
+data:
+  authz.rego: |-
+{{ .Files.Get "files/policy/authz.rego" | indent 4 }}
+  data.json: |-
+{{ .Files.Get "files/policy/data.json" | indent 4 }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  labels: {{- include "dbf.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.api.replicas }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  strategy:
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector:
+    matchLabels: {{- include "dbf.selector" (dict "root" . "component" "api") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "dbf.labels" . | nindent 8 }}
+        app.kubernetes.io/component: api
+      annotations:
+        {{- if $opa }}
+        checksum/policy: {{ printf "%s%s" (.Files.Get "files/policy/authz.rego") (.Files.Get "files/policy/data.json") | sha256sum }}
+        {{- end }}
+        {{- with .Values.api.podAnnotations }}{{ toYaml . | nindent 8 }}{{- end }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "dbf.podSecurity" . | nindent 8 }}
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      terminationGracePeriodSeconds: 40
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: {{- include "dbf.selector" (dict "root" . "component" "api") | nindent 14 }}
+      containers:
+        - name: api
+          image: "{{ .Values.image.api.repository }}:{{ .Values.image.api.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.api.pullPolicy }}
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: management, containerPort: 8081 }
+          env:
+            - { name: DB_URL, value: {{ include "dbf.dbUrl" . | quote }} }
+            - { name: DB_USER, value: {{ .Values.database.user | quote }} }
+            - name: DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: DB_PASSWORD } }
+            - name: DBF_JWT_SECRET
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: DBF_JWT_SECRET } }
+            - name: DBF_ENCRYPTION_KEY
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: DBF_ENCRYPTION_KEY } }
+            - name: DBF_JWT_SECRET_PREVIOUS
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: DBF_JWT_SECRET_PREVIOUS, optional: true } }
+            - name: DBF_ENCRYPTION_KEYS_PREVIOUS
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: DBF_ENCRYPTION_KEYS_PREVIOUS, optional: true } }
+            - name: ANTHROPIC_API_KEY
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: ANTHROPIC_API_KEY, optional: true } }
+            - { name: DBF_ALLOW_PRIVATE_TARGETS, value: {{ .Values.api.allowPrivateTargets | quote }} }
+            - { name: DBF_COLLECT_INTERVAL_MS, value: {{ .Values.api.collectIntervalMs | quote }} }
+            - { name: DBF_AI_PROVIDER, value: {{ .Values.api.ai.provider | quote }} }
+            - { name: DBF_AI_MODEL, value: {{ .Values.api.ai.model | quote }} }
+            - { name: DBF_AI_EFFORT, value: {{ .Values.api.ai.effort | quote }} }
+            - { name: DBF_POLICY_ENGINE, value: {{ .Values.policy.engine | quote }} }
+            {{- if $opa }}
+            - { name: DBF_OPA_URL, value: "http://127.0.0.1:8181" }
+            {{- end }}
+            - { name: DBF_REQUIRE_DB_TLS, value: {{ .Values.database.requireTls | quote }} }
+            - { name: MANAGEMENT_PORT, value: "8081" }
+            - { name: JAVA_TOOL_OPTIONS, value: "-XX:MaxRAMPercentage=70 -XX:+ExitOnOutOfMemoryError" }
+            {{- with .Values.api.extraEnv }}{{ toYaml . | nindent 12 }}{{- end }}
+          startupProbe:
+            httpGet: { path: /actuator/health/liveness, port: management }
+            periodSeconds: 5
+            failureThreshold: 36
+          livenessProbe:
+            httpGet: { path: /actuator/health/liveness, port: management }
+            periodSeconds: 15
+            failureThreshold: 4
+          readinessProbe:
+            httpGet: { path: /actuator/health/readiness, port: management }
+            periodSeconds: 10
+            failureThreshold: 3
+          lifecycle:
+            preStop: { sleep: { seconds: 5 } }   # let endpoints drop the pod before Spring's graceful shutdown starts
+          resources: {{- toYaml .Values.api.resources | nindent 12 }}
+          securityContext: {{- include "dbf.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            {{- if .Values.database.tlsSecret }}
+            - { name: db-tls, mountPath: /certs, readOnly: true }
+            {{- end }}
+        {{- if $opa }}
+        - name: opa
+          image: {{ .Values.policy.opaImage }}
+          args: ["run", "--server", "--addr=127.0.0.1:8181", "--log-level=error", "/policy/authz.rego", "/policy/data.json"]
+          resources:
+            requests: { cpu: 20m, memory: 32Mi }
+            limits: { cpu: 200m, memory: 128Mi }
+          securityContext: {{- include "dbf.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - { name: policy, mountPath: /policy, readOnly: true }
+        {{- end }}
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 256Mi }
+        {{- if .Values.database.tlsSecret }}
+        - name: db-tls
+          secret:
+            secretName: {{ .Values.database.tlsSecret }}
+            defaultMode: 0440   # the JDBC driver refuses a client key that others can read
+        {{- end }}
+        {{- if $opa }}
+        - name: policy
+          configMap: { name: {{ $name }}-policy }
+        {{- end }}
+      {{- with .Values.api.nodeSelector }}
+      nodeSelector: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.api.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.api.affinity }}
+      affinity: {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  labels: {{- include "dbf.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+spec:
+  selector: {{- include "dbf.selector" (dict "root" . "component" "api") | nindent 4 }}
+  ports:
+    - { name: http, port: 8080, targetPort: http }
+    - { name: management, port: 8081, targetPort: management }
+{{- if .Values.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $name }}
+  labels: {{- include "dbf.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: {{ $name }} }
+  minReplicas: {{ .Values.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: {{ .Values.autoscaling.targetCPUUtilizationPercentage }} } }
+{{- end }}
+{{- if .Values.podDisruptionBudget.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  labels: {{- include "dbf.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels: {{- include "dbf.selector" (dict "root" . "component" "api") | nindent 6 }}
+{{- end }}
