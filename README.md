@@ -193,14 +193,15 @@ privileges. The requirements, and the test behind each one, are in [docs/securit
 - Not built yet: retention policy, redaction metadata, event types other than `snapshot`, incident auto-detection.
 
 ## Known gaps (read before a production deployment)
-- No refresh tokens, MFA, SSO or invitation emails; open self-registration (a new account can do nothing until it joins or
-  creates an organisation). Login lockout is per email, so anyone can lock an account for 15 minutes.
-- Tenant isolation is application-level only; PostgreSQL row-level security is not enabled yet.
+- TOTP MFA and rotating refresh tokens exist in the API, but the web page does not use them yet (no MFA screen; it signs in
+  again when the 15-minute token expires). No MFA recovery codes, SSO or invitation emails; open self-registration (a new
+  account can do nothing until it joins or creates an organisation). Login lockout is per email, slowed by per-address limits.
+- Tenant isolation is enforced twice: in every query and by PostgreSQL row-level security under a restricted login role. An
+  existing database from before migration V8 needs the `dbf_app` and `dbf_api` roles created once ([deployment.md](docs/deployment.md)).
 - Keys come from the environment, not a KMS; the JWT signing key is symmetric. Service accounts use DBForensics-issued keys; federation
   with Kubernetes or cloud workload identity (OIDC token exchange) is not built.
 - TLS covers API to metadata database. Browser to web, web to API and API to OPA are plain HTTP inside the compose network; terminate
   TLS at an ingress or mesh in front of them.
-- DNS rebinding between the SSRF check and the connection is not closed (see `TargetValidator`).
 - Flyway migrations live in `apps/api/src/main/resources/db/migration`, not the top-level `database/` folder.
 - No distributed tracing. The bundled PostgreSQL in the Helm chart has no replication; use a managed database in production.
 - The CI workflow has not been run on GitHub yet; its steps were run locally where possible (see docs/deployment.md#verified).

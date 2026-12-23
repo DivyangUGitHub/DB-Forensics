@@ -17,7 +17,10 @@ generated OpenAPI document yet; when a controller changes, update this file.
   The Roles column below abbreviates: A = `ORGANISATION_ADMIN`, I = `INVESTIGATOR`, V = `VIEWER`, Au = `AUDITOR`.
   Some actions are for people only, never for service accounts; they are marked "person".
 - **Errors**: RFC 9457 problem details (`{"status":400,"detail":"..."}`). Validation failures return 400, a missing login
-  returns 401, a refused action returns 403, and another organisation's id returns 404. Login lockout and a second concurrent AI investigation return 429.
+  returns 401, a refused action returns 403, and another organisation's id returns 404. Login lockout, a rate limit and a second concurrent AI investigation return 429 (with `Retry-After` in seconds). A request body over 1 MiB returns 413.
+- **Rate limits**: per client address, 30 requests a minute to `/api/v1/auth/*` and 600 a minute to the rest of the API
+  (`DBF_RATE_LIMIT_AUTH_PER_MINUTE`, `DBF_RATE_LIMIT_API_PER_MINUTE`). The address is the one the web app's proxy forwards
+  (see [security.md](security.md)).
 - **Limits**: lists are capped server-side (for example 50 incidents, 50 rows per snapshot section). There is no pagination
   cursor yet.
 
@@ -26,8 +29,18 @@ generated OpenAPI document yet; when a controller changes, update this file.
 | Method | Path | Body | Notes |
 |---|---|---|---|
 | POST | `/auth/register` | `{email, password}` (password 12 to 128 characters) | Open self-registration. The new account can do nothing until it creates or joins an organisation. |
-| POST | `/auth/login` | `{email, password}` | Returns `{accessToken, expiresIn}` (seconds). After 5 failures in 15 minutes the account is locked for 15 minutes. |
-| POST | `/auth/token` | `{key}` | Exchanges a service-account key for a 15-minute token bound to that key. |
+| POST | `/auth/login` | `{email, password, otp?}` | Returns `{accessToken, expiresIn, refreshToken, refreshExpiresIn}` (seconds). With MFA on and no `otp`, a correct password gets 401 `mfa_required`; send the same request again with the 6-digit code. A wrong code counts as a failed login. After 5 failures in 15 minutes the account is locked for 15 minutes. |
+| POST | `/auth/refresh` | `{refreshToken}` | Returns a new access token and a new refresh token; the old refresh token stops working. Each refresh token lasts 8 hours and a sign-in at most 7 days. Presenting a refresh token a second time revokes the whole sign-in and records a `SECURITY_ALERT`. 401 for an unknown, expired, reused or revoked token, or a disabled account. |
+| POST | `/auth/logout` | `{refreshToken}` | Revokes the sign-in the token belongs to. Always 204. Access tokens already issued stay valid until they expire (15 minutes). |
+| POST | `/auth/token` | `{key}` | Exchanges a service-account key for a 15-minute token bound to that key (no refresh token). |
+| GET | `/auth/mfa` | | `{enabled, pending}` for the signed-in person. |
+| POST | `/auth/mfa/setup` | | Returns `{secret, otpauthUri}` for an authenticator app. Not used for sign-in until confirmed. 409 if MFA is already on. |
+| POST | `/auth/mfa/enable` | `{otp}` | Confirms the pending secret with a current code (422 if wrong). Signs out every other sign-in of this person. |
+| POST | `/auth/mfa/disable` | `{password, otp}` | Needs both; 422 if either is wrong. Signs out every sign-in of this person. |
+
+The MFA endpoints are for people only (a service-account token gets 403). Each code is accepted once: a code already used
+for this account (or an older one) is refused even within its 30-second window. The secret is stored encrypted with the
+same key ring as target passwords.
 
 ## Organisation and people
 

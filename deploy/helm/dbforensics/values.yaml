@@ -50,7 +50,12 @@ web:
 database:
   # JDBC URL; empty means the bundled PostgreSQL below.
   url: ""
+  # Schema owner: used only by migrations (Flyway). Its password is the Secret key DB_PASSWORD.
   user: dbf
+  # The API's own login: a member of dbf_app with no schema rights, so row-level security and the append-only grants hold
+  # even for a session that resets its role. Its password is the Secret key DB_APP_PASSWORD. The bundled PostgreSQL creates
+  # it; for an external database create it once (docs/deployment.md). Empty: the API logs in as the owner (weaker).
+  appUser: dbf_api
   # Mutual TLS to the database: a Secret with ca.crt, client.crt and client.pk8 (PKCS#8 DER), mounted at /certs.
   # Put sslmode=verify-full&sslrootcert=/certs/ca.crt&sslcert=/certs/client.crt&sslkey=/certs/client.pk8 in database.url.
   tlsSecret: ""

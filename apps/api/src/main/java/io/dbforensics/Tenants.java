@@ -62,10 +62,11 @@ class Tenants {
             } catch (IllegalArgumentException | NullPointerException e) {
                 throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "service token without a key");
             }
-            long live = db.sql("""
+            // Before the caller's organisation is known, so system scope; the key and account ids pin the row.
+            long live = DbScope.asSystem(() -> db.sql("""
                     select count(*) from service_account_keys
                     where id = :k and account_id = :a and revoked_at is null and expires_at > now()""")
-                .param("k", keyId).param("a", id).query(Long.class).single();
+                .param("k", keyId).param("a", id).query(Long.class).single());
             if (live == 0) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "service account key revoked or expired");
         }
         return c;

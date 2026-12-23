@@ -56,8 +56,8 @@ class AiService {
      */
     @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 60_000, initialDelay = 10_000)
     void markInterrupted() {
-        db.sql("update ai_investigations set status = 'failed', error = 'interrupted (for example by a restart)', finished_at = now() "
-            + "where status in ('queued', 'running') and created_at < now() - interval '30 minutes'").update();
+        DbScope.asSystem(() -> db.sql("update ai_investigations set status = 'failed', error = 'interrupted (for example by a restart)', finished_at = now() "
+            + "where status in ('queued', 'running') and created_at < now() - interval '30 minutes'").update());
     }
 
     Map<String, Object> status() {
@@ -80,7 +80,7 @@ class AiService {
                 + "values (:o, :i, :p, :m, 'queued', :u) returning id")
             .param("o", org).param("i", incidentId).param("p", provider.name()).param("m", provider.model()).param("u", user)
             .query(UUID.class).single();
-        pool.submit(() -> execute(id, org, user, incidentId));
+        pool.submit(() -> DbScope.asOrg(org, () -> execute(id, org, user, incidentId)));
         return id;
     }
 

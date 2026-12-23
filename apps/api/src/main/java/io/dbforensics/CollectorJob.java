@@ -35,23 +35,26 @@ class CollectorJob {
     @Scheduled(fixedDelayString = "${dbf.collect-interval-ms:15000}")
     void tick() {
         // Claim atomically: with several replicas, the first to claim an instance in this interval collects it.
-        var targets = db.sql("""
+        var targets = DbScope.asSystem(() -> db.sql("""
                 update db_instances set collect_claimed_at = now()
                 where collecting and (collect_claimed_at is null or collect_claimed_at < now() - make_interval(secs => :s))
                 returning id, org_id""")
             .param("s", intervalMs * 0.8 / 1000.0)
-            .query((rs, n) -> new UUID[] {rs.getObject(1, UUID.class), rs.getObject(2, UUID.class)}).list();
-        for (UUID[] t : targets) {
-            try {
-                collector.collectNow(t[1], t[0]);
-                ok.increment();
-            } catch (Exception e) {
-                failed.increment();
-                String why = e instanceof SQLException s ? "SQLSTATE " + s.getSQLState()
-                    : e instanceof IllegalArgumentException ? e.getMessage() : e.getClass().getSimpleName();
-                log.warn("collection failed for instance {}: {}", t[0], why);
-                db.sql("update db_instances set last_collect_error = :m where id = :i").param("m", why).param("i", t[0]).update();
-            }
+            .query((rs, n) -> new UUID[] {rs.getObject(1, UUID.class), rs.getObject(2, UUID.class)}).list());
+        for (UUID[] t : targets) DbScope.asOrg(t[1], () -> collect(t));
+    }
+
+    /** One claimed instance, with that organisation's database scope. */
+    private void collect(UUID[] t) {
+        try {
+            collector.collectNow(t[1], t[0]);
+            ok.increment();
+        } catch (Exception e) {
+            failed.increment();
+            String why = e instanceof SQLException s ? "SQLSTATE " + s.getSQLState()
+                : e instanceof IllegalArgumentException ? e.getMessage() : e.getClass().getSimpleName();
+            log.warn("collection failed for instance {}: {}", t[0], why);
+            db.sql("update db_instances set last_collect_error = :m where id = :i").param("m", why).param("i", t[0]).update();
         }
     }
 }

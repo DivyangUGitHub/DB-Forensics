@@ -31,6 +31,8 @@ class AcceptanceTest {
 
     @DynamicPropertySource
     static void props(DynamicPropertyRegistry r) {
+        // Many sign-ins from one address; the limiter itself is tested in RequestLimitsTest and below.
+        r.add("dbf.rate-limit.auth-per-minute", () -> "10000");
         r.add("spring.datasource.url", pg::getJdbcUrl);
         r.add("spring.datasource.username", pg::getUsername);
         r.add("spring.datasource.password", pg::getPassword);

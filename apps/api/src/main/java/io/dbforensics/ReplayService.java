@@ -95,7 +95,7 @@ class ReplayService {
             .param("o", org).param("i", r.incidentId()).param("s", r.scenario()).param("seed", seed)
             .param("p", EvidenceChain.canonicalJson(params)).param("u", user).query(UUID.class).single();
         int d = depth;
-        pool.submit(() -> run(id, r.scenario(), seed, d, repeat));
+        pool.submit(() -> DbScope.asOrg(org, () -> run(id, r.scenario(), seed, d, repeat)));
         return id;
     }
 
@@ -217,8 +217,8 @@ class ReplayService {
     /** A replay that has been running or queued for a quarter of an hour was lost (for example in a restart). */
     @Scheduled(fixedDelay = 60_000, initialDelay = 30_000)
     void failStale() {
-        db.sql("update replays set status = 'failed', finished_at = now(), error = 'interrupted' "
-            + "where status in ('queued', 'running') and created_at < now() - interval '15 minutes'").update();
+        DbScope.asSystem(() -> db.sql("update replays set status = 'failed', finished_at = now(), error = 'interrupted' "
+            + "where status in ('queued', 'running') and created_at < now() - interval '15 minutes'").update());
     }
 
     private static boolean blank(String s) { return s == null || s.isBlank(); }

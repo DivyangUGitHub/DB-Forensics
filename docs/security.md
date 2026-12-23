@@ -11,7 +11,7 @@ What the deployment promises, how each promise is enforced, and the test that ch
 | S2 | Every API handler declares the action it needs; an undeclared handler is refused. | `Authorization` interceptor, `@Policy.Requires` | `SecurityAcceptanceTest.everyHandlerDeclaresAKnownAction` |
 | S3 | Roles grant only their listed actions: viewers cannot write, investigators cannot manage people or instances, auditors read security data but change nothing. | `policy/data.json`, `Policy.Builtin` / OPA | `PolicyTest`, Rego tests in `authz_test.rego` (16), `SecurityAcceptanceTest` (HTTP 403 for each role) |
 | S4 | The built-in engine and OPA make the same decision for every role, kind and action; an unreachable OPA denies. | `Policy.Opa` fails closed | `OpaPolicyTest` (all ~500 combinations; OPA 1.23.3 in Testcontainers), and the whole `SecurityAcceptanceTest` runs with OPA as the live engine |
-| S5 | One organisation cannot see or change another's data. | `org_id` in every query (`Tenants`) | `AcceptanceTest` (404 across organisations for each resource type) |
+| S5 | One organisation cannot see or change another's data. | `org_id` in every query (`Tenants`), and PostgreSQL row-level security underneath (S19) | `AcceptanceTest` (404 across organisations for each resource type) |
 | S6 | Role changes, removals, disabled accounts and revoked service keys apply on the next request. | `Tenants` reads the caller from the database per request | `SecurityAcceptanceTest` (removed member 403; revoked key 401; disabled account 401) |
 | S7 | An organisation always keeps an administrator. | `MemberController.requireAnotherAdmin` (row locks) | `SecurityAcceptanceTest` (409 on demoting or removing the last admin) |
 | S8 | Service accounts are never administrators and cannot approve AI-suggested SQL or manage people. | DB constraint `users_service_not_admin`; `human_only` in policy | `PolicyTest`, `SecurityAcceptanceTest` (400 for admin role; 403 on SQL decision) |
@@ -25,6 +25,14 @@ What the deployment promises, how each promise is enforced, and the test that ch
 | S16 | A backup restores to an identical database whose evidence and security chains verify and whose append-only triggers still hold. | `scripts/backup.sh`, `scripts/restore-check.sh` | `SecurityAcceptanceTest.backupAndRestore` (pg_dump/pg_restore, every table compared row for row) |
 | S17 | Secrets never leave the API: no password, key or token appears in responses or the security log. | Response records omit them; events store prefixes only | `AcceptanceTest`, `SecurityAcceptanceTest` |
 | S18 | The AI copilot never receives credentials or execution tools (Phase 8). | `Copilot`, `SqlReview` | `CopilotTest`, `AcceptanceTest` (hijacked-model run) |
+| S19 | Tenant isolation holds even if an application query forgets its `org_id` filter: PostgreSQL itself hides and refuses other organisations' rows. | Migration `V8`: `FORCE ROW LEVEL SECURITY` with policy `tenant_isolation` on 10 tables; every connection runs as role `dbf_app` with `dbf.org` set from the caller (`ScopedDataSource`, `DbScope`); the API logs in as `dbf_api`, which owns nothing and cannot bypass RLS. The API refuses to start if this is not in force (`DBF_REQUIRE_RLS`, default true). | `SecurityAcceptanceTest.tenantRowsAreIsolatedByTheDatabaseItself` (unscoped reads see 0 rows, cross-tenant insert refused by `WITH CHECK`, `reset role`/`set role` to the owner, `alter table` and `no force row level security` all refused) |
+| S20 | Evidence, reports, the security log and the AI audit trail are append-only for the API's database role, not only by trigger. | `V8` grants `dbf_app` only `select, insert` on those tables | same test (update and delete refused with permission denied) |
+| S21 | People can turn on TOTP two-factor sign-in; each code works once; turning it on or off needs a current code (and the password to turn off) and signs out every session. | `Totp` (RFC 6238), `MfaController`, `AuthController.login`, `users.mfa_last_step` | `TotpTest` (RFC 6238 test vectors), `SecurityAcceptanceTest.mfaRefreshTokensAndRequestLimits` |
+| S22 | Refresh tokens rotate on every use, are stored only as SHA-256, last 8 hours (a sign-in at most 7 days), and a reused token revokes the whole sign-in and raises `SECURITY_ALERT`. Logout revokes it. | `Sessions`, table `refresh_tokens` (`V9`) | same test |
+| S23 | Per client address: 30 requests a minute to sign-in endpoints, 600 a minute elsewhere (429 with `Retry-After`); request bodies over 1 MiB are refused (413). | `RequestLimits`; the client address comes from `X-Forwarded-For` written by the web proxy (`server.forward-headers-strategy: native`) | `RequestLimitsTest`, `SecurityAcceptanceTest` (413) |
+| S24 | Monitored-database connections cannot be steered at private or special addresses by DNS rebinding: the address checked is the address the socket actually connects to, including IPv4 hidden in IPv6 (mapped, NAT64, 6to4). | `GuardedSocketFactory`, `TargetValidator.checkAddress` | `TargetValidatorTest` |
+| S25 | Pages only run scripts the server rendered (per-request CSP nonce, `strict-dynamic`, no `unsafe-inline` for scripts), cannot be framed, and pin HTTPS behind TLS. | `apps/web/proxy.ts`, `next.config.mjs` (HSTS, COOP, CORP, Permissions-Policy, `X-Frame-Options: DENY`) | checked by hand with `curl -I` against the compose stack (not automated) |
+| S26 | No committed secret, no HIGH/CRITICAL dependency vulnerability with a known fix, no Dockerfile misconfiguration, no high npm advisory. | CI job `security-scan` (gitleaks 8.30.1, Trivy 0.77.0, `npm audit`) | Run locally on 2026-12-23: gitleaks found no leaks in 30 commits; Trivy found 4 CRITICAL and 3 HIGH in Spring Boot 4.1.2, Tomcat 11.0.27 and Bouncy Castle 1.81, fixed by moving to Boot 4.1.3, Tomcat 11.0.30 and Bouncy Castle 1.87; `npm audit`: 0 |
 
 Checked by hand on 2026-12-23 against the local compose stack (not automated):
 - `docker-compose.tls.yml`: the API connected with 10 pooled sessions, all TLSv1.3 with client DN `/CN=dbf`. `psql` without a
@@ -84,14 +92,24 @@ What the Helm chart (`deploy/helm/dbforensics`, guide in [deployment.md](deploym
 
 ## Known limits
 
+- Nothing is unhackable. These controls close the known classes of attack listed above; they have not been checked by an
+  external penetration test.
 - The hash chains detect edits made around the database trigger by someone who cannot also recompute the chain. A database
   superuser can rewrite a chain consistently; signed or externally anchored checkpoints are not built. Removal of the newest
   events is not detectable from the chain alone.
 - The security event is written in its own transaction just before the change it describes commits; if that commit then fails,
   the log records an action that did not happen.
-- Lockout is per email (an attacker can lock someone out for 15 minutes); there is no per-IP limit because requests reach the API
-  through the web proxy.
-- No MFA, SSO, refresh tokens, KMS, or OIDC federation for workloads. TLS is only on the API to metadata database connection;
-  terminate TLS at the ingress ([deployment.md](deployment.md)); web to API and API to OPA stay plain HTTP inside the cluster.
-- Row-level security in PostgreSQL is not enabled; tenant isolation relies on the application queries tested above.
-- No external penetration test or dependency vulnerability scan has been run as part of this work.
+- Lockout is per email, so an attacker can lock someone out for 15 minutes. The per-address limits (S23) slow this down.
+- Per-address limits trust the address the web proxy forwards. The proxy takes the entry `TRUSTED_PROXY_HOPS` (default 1) from
+  the right of `X-Forwarded-For`. Behind an ingress that appends the peer address this is the real client. With the web app
+  exposed directly, a client can send its own header and pick its own key. The API also trusts `X-Forwarded-For` from private
+  addresses, so anything that can reach port 8080 directly on a private network can do the same (Helm's NetworkPolicy lets
+  only the web pods reach it; compose binds it to 127.0.0.1).
+- MFA has no recovery codes and an administrator cannot reset another person's MFA: a person who loses their authenticator
+  needs a database operator to clear `mfa_secret_enc`. No SSO, KMS or OIDC federation for workloads.
+- Access tokens (15 minutes) are not revoked by logout; only refresh tokens are.
+- Row-level security protects against application query mistakes and SQL injection through the API's own login. It does not
+  protect against the database owner or a superuser, which Flyway uses for migrations.
+- TLS is only on the API to metadata database connection; terminate TLS at the ingress ([deployment.md](deployment.md)). Web
+  to API and API to OPA stay plain HTTP inside the cluster.
+- Container images are not yet scanned or signed in CI; the Trivy job scans the repository (dependencies, Dockerfiles, chart).

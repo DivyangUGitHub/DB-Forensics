@@ -18,8 +18,11 @@ class SecurityController {
     private final CredentialCipher cipher;
     private final Policy policy;
     private final Props props;
+    private final ScopedDataSource scoped;
 
-    SecurityController(JdbcClient db, Tenants tenants, SecurityLog security, CredentialCipher cipher, Policy policy, Props props) {
+    SecurityController(JdbcClient db, Tenants tenants, SecurityLog security, CredentialCipher cipher, Policy policy, Props props,
+                       ScopedDataSource scoped) {
+        this.scoped = scoped;
         this.db = db;
         this.tenants = tenants;
         this.security = security;
@@ -52,6 +55,9 @@ class SecurityController {
         out.put("credentialsOnOlderKeys", stale);
         out.put("previousJwtSecretAccepted", props.jwtSecretPrevious() != null && !props.jwtSecretPrevious().isBlank());
         out.put("metadataDbTlsRequired", props.security() != null && props.security().requireDbTls());
+        var iso = scoped.enforcement();
+        out.put("tenantIsolation", Map.of("rowLevelSecurity", iso.enforced(), "restrictedRole", iso.appRole(),
+            "restrictedLogin", iso.loginRestricted(), "detail", iso.detail()));
         out.put("loginLockout", Map.of("failures", AuthController.MAX_FAILURES, "windowMinutes", AuthController.LOCKOUT.toMinutes()));
         return out;
     }

@@ -41,6 +41,9 @@ class TargetConnector {
         p.setProperty("loginTimeout", "5");
         p.setProperty("socketTimeout", "10");
         p.setProperty("ApplicationName", "dbforensics");
+        // Re-checks the address the driver actually connects to (DNS rebinding); see GuardedSocketFactory.
+        p.setProperty("socketFactory", GuardedSocketFactory.class.getName());
+        p.setProperty("socketFactoryArg", props.allowPrivateTargets() ? "private" : "public");
         // lock_timeout bounds how long planning or a catalog read may wait behind someone else's lock.
         p.setProperty("options", "-c statement_timeout=5000 -c lock_timeout=2000 -c default_transaction_read_only=on");
         // Simple query mode: EXPLAIN (GENERIC_PLAN) accepts $1-style placeholders only when the server sees the text as is.

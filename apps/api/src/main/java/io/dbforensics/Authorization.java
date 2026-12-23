@@ -38,14 +38,21 @@ class Authorization implements WebMvcConfigurer {
         r.addInterceptor(new HandlerInterceptor() {
             @Override
             public boolean preHandle(HttpServletRequest req, HttpServletResponse res, Object handler) {
+                DbScope.clear();
                 if (!(handler instanceof HandlerMethod hm)) return true; // not a controller (static resource, 404)
-                check(req, hm);
+                DbScope.set(check(req, hm)); // database rows of the caller's organisation only (row-level security)
                 return true;
+            }
+
+            @Override
+            public void afterCompletion(HttpServletRequest req, HttpServletResponse res, Object handler, Exception ex) {
+                DbScope.clear();
             }
         }).addPathPatterns("/api/v1/**").excludePathPatterns("/api/v1/auth/**");
     }
 
-    private void check(HttpServletRequest req, HandlerMethod hm) {
+    /** Returns the caller's organisation (null before they have one). */
+    private java.util.UUID check(HttpServletRequest req, HandlerMethod hm) {
         Policy.Requires need = hm.getMethodAnnotation(Policy.Requires.class);
         Authentication a = SecurityContextHolder.getContext().getAuthentication();
         if (a == null || !a.isAuthenticated()) throw new ResponseStatusException(HttpStatus.UNAUTHORIZED);
@@ -61,6 +68,20 @@ class Authorization implements WebMvcConfigurer {
             security.denied(c.org(), c.id(), req.getRemoteAddr(), need.value(), req.getRequestURI());
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "not permitted: " + need.value());
         }
+        return c.org();
+    }
+
+    /** Clears the database scope around every request, including those the interceptor does not see (/auth, errors). */
+    @Bean
+    static jakarta.servlet.Filter dbScopeReset() {
+        return (request, response, chain) -> {
+            DbScope.clear();
+            try {
+                chain.doFilter(request, response);
+            } finally {
+                DbScope.clear();
+            }
+        };
     }
 
     @Bean // static: this configuration class itself depends on the Policy bean

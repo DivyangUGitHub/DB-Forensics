@@ -64,9 +64,18 @@ spec:
             - { name: management, containerPort: 8081 }
           env:
             - { name: DB_URL, value: {{ include "dbf.dbUrl" . | quote }} }
+            {{- if .Values.database.appUser }}
+            - { name: DB_USER, value: {{ .Values.database.appUser | quote }} }
+            - name: DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: DB_APP_PASSWORD } }
+            - { name: SPRING_FLYWAY_USER, value: {{ .Values.database.user | quote }} }
+            - name: SPRING_FLYWAY_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: DB_PASSWORD } }
+            {{- else }}
             - { name: DB_USER, value: {{ .Values.database.user | quote }} }
             - name: DB_PASSWORD
               valueFrom: { secretKeyRef: { name: {{ $secret }}, key: DB_PASSWORD } }
+            {{- end }}
             - name: DBF_JWT_SECRET
               valueFrom: { secretKeyRef: { name: {{ $secret }}, key: DBF_JWT_SECRET } }
             - name: DBF_ENCRYPTION_KEY

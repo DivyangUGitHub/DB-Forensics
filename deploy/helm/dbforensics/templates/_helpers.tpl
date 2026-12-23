@@ -17,7 +17,7 @@ app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 
 {{- define "dbf.secret" -}}
-{{- required "existingSecret is required: create a Secret with DB_PASSWORD, DBF_JWT_SECRET and DBF_ENCRYPTION_KEY (docs/deployment.md)" .Values.existingSecret -}}
+{{- required "existingSecret is required: create a Secret with DB_PASSWORD, DB_APP_PASSWORD, DBF_JWT_SECRET and DBF_ENCRYPTION_KEY (docs/deployment.md)" .Values.existingSecret -}}
 {{- end -}}
 
 {{- define "dbf.dbUrl" -}}

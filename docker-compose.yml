@@ -6,8 +6,10 @@ services:
       POSTGRES_DB: dbforensics
       POSTGRES_USER: dbf
       POSTGRES_PASSWORD: ${META_DB_PASSWORD:?set in .env}
+      APP_DB_PASSWORD: ${META_APP_DB_PASSWORD:?set in .env}
     volumes:
       - meta-data:/var/lib/postgresql   # PostgreSQL 18 images keep data under /var/lib/postgresql
+      - ./database/seed/meta-init.sh:/docker-entrypoint-initdb.d/01-app-role.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U dbf -d dbforensics"]
       interval: 5s
@@ -58,8 +60,11 @@ services:
       meta-db: { condition: service_healthy }
     environment:
       DB_URL: jdbc:postgresql://meta-db:5432/dbforensics
-      DB_USER: dbf
-      DB_PASSWORD: ${META_DB_PASSWORD}
+      # The API logs in as dbf_api (no schema rights, row-level security applies); only Flyway uses the owner.
+      DB_USER: dbf_api
+      DB_PASSWORD: ${META_APP_DB_PASSWORD}
+      SPRING_FLYWAY_USER: dbf
+      SPRING_FLYWAY_PASSWORD: ${META_DB_PASSWORD}
       DBF_JWT_SECRET: ${DBF_JWT_SECRET:?set in .env}
       DBF_ENCRYPTION_KEY: ${DBF_ENCRYPTION_KEY:?set in .env}
       DBF_ALLOW_PRIVATE_TARGETS: "true"   # dev only: lets the API reach target-db on the Docker network

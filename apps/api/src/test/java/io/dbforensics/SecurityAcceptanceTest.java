@@ -50,7 +50,8 @@ import org.testcontainers.postgresql.PostgreSQLContainer;
 @SpringBootTest(webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT)
 class SecurityAcceptanceTest {
     @Container static final PostgreSQLContainer pg = new PostgreSQLContainer("postgres:18")
-        .withCommand("postgres", "-c", "shared_preload_libraries=pg_stat_statements");
+        .withCommand("postgres", "-c", "shared_preload_libraries=pg_stat_statements")
+        .withInitScript("app-login-role.sql"); // the production setup: the API logs in as dbf_api, not as the owner
     @Container static final GenericContainer<?> opa = OpaPolicyTest.opaContainer();
 
     static final String PREVIOUS_JWT = "previous-secret-previous-secret-previous-1";
@@ -58,9 +59,13 @@ class SecurityAcceptanceTest {
 
     @DynamicPropertySource
     static void props(DynamicPropertyRegistry r) {
+        // Many sign-ins from one address; the limiter itself is tested in RequestLimitsTest and below.
+        r.add("dbf.rate-limit.auth-per-minute", () -> "10000");
         r.add("spring.datasource.url", pg::getJdbcUrl);
-        r.add("spring.datasource.username", pg::getUsername);
-        r.add("spring.datasource.password", pg::getPassword);
+        r.add("spring.datasource.username", () -> "dbf_api");
+        r.add("spring.datasource.password", () -> "api-login-pass-1");
+        r.add("spring.flyway.user", pg::getUsername);
+        r.add("spring.flyway.password", pg::getPassword);
         r.add("spring.datasource.hikari.connection-timeout", () -> "3000");
         r.add("dbf.jwt-secret", () -> "current-secret-current-secret-current-12");
         r.add("dbf.jwt-secret-previous", () -> PREVIOUS_JWT);
@@ -75,6 +80,7 @@ class SecurityAcceptanceTest {
 
     @Value("${local.server.port}") int port;
     @Autowired JdbcClient db;
+    @Autowired javax.sql.DataSource dataSource;
     @Autowired SecretRotation rotation;
     @Autowired CollectorJob collectorJob;
     @Value("${local.management.port}") int managementPort;
@@ -142,6 +148,131 @@ class SecurityAcceptanceTest {
         }
         assertTrue(checked >= 40, "expected the whole API, saw " + checked);
         assertTrue(missing.isEmpty(), "handlers without a known @Requires action: " + missing);
+    }
+
+    /**
+     * Row-level security and the restricted role, checked in the database itself: application connections see only their
+     * organisation's rows, nothing without a scope, cannot write rows for another organisation, and cannot change or
+     * delete append-only records even with system scope.
+     */
+    @Test
+    void tenantRowsAreIsolatedByTheDatabaseItself() throws Exception {
+        UUID a = UUID.randomUUID(), b = UUID.randomUUID();
+        try (var c = java.sql.DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword());
+             var st = c.createStatement()) {
+            st.execute("insert into organisations(id, name) values ('" + a + "', 'rls-a'), ('" + b + "', 'rls-b')");
+            for (UUID o : List.of(a, b)) {
+                st.execute("insert into security_events(chain, seq, org_id, at, kind, detail_json, prev_hash, hash) values ('rls-"
+                    + o + "', 1, '" + o + "', now(), 'RLS_PROBE', '{}', 'x', 'y')");
+            }
+        }
+        String count = "select count(*) from security_events where kind = 'RLS_PROBE'";
+        assertEquals(0L, db.sql(count).query(Long.class).single(), "no scope: no tenant rows");
+        assertEquals(1L, DbScope.asOrg(a, () -> db.sql(count).query(Long.class).single()));
+        assertEquals(0L, DbScope.asOrg(a, () -> db.sql(count + " and org_id = :b").param("b", b).query(Long.class).single()),
+            "even an explicit filter for another organisation returns nothing");
+        assertEquals(2L, DbScope.asSystem(() -> db.sql(count).query(Long.class).single()));
+
+        // Writing a row for another organisation is refused by the policy's WITH CHECK.
+        var wrongOrg = assertThrows(org.springframework.dao.DataAccessException.class, () -> DbScope.asOrg(a, () ->
+            db.sql("insert into security_events(chain, seq, org_id, at, kind, detail_json, prev_hash, hash) "
+                + "values ('rls-x', 1, :b, now(), 'RLS_PROBE', '{}', 'x', 'y')").param("b", b).update()));
+        assertTrue(String.valueOf(wrongOrg.getMostSpecificCause().getMessage()).contains("row-level security"), wrongOrg.getMostSpecificCause().getMessage());
+
+        // The application role may only insert into append-only tables and cannot touch the schema.
+        for (String sql : List.of("update security_events set kind = 'X' where kind = 'RLS_PROBE'",
+                                  "delete from evidence", "truncate evidence", "alter table evidence disable trigger all",
+                                  "alter table security_events disable row level security", "drop table reports")) {
+            var e = assertThrows(org.springframework.dao.DataAccessException.class,
+                () -> DbScope.asSystem(() -> db.sql(sql).update()), sql);
+            String why = String.valueOf(e.getMostSpecificCause().getMessage());
+            assertTrue(why.contains("permission denied") || why.contains("must be owner"), sql + ": " + why);
+        }
+
+        // Escape attempt: a session that resets its role and its scope is still the non-owner login role dbf_api, so it
+        // still cannot change the schema or append-only rows, and row-level security still hides every tenant's rows.
+        try (var c = dataSource.getConnection(); var st = c.createStatement()) {
+            st.execute("reset role");
+            st.execute("select set_config('dbf.org', '', false)");
+            try (var rs = st.executeQuery("select current_user, " + count.substring("select ".length()))) {
+                rs.next();
+                assertEquals("dbf_api", rs.getString(1));
+                assertEquals(0L, rs.getLong(2));
+            }
+            for (String sql : List.of("delete from evidence", "alter table evidence disable trigger all",
+                                      "alter table security_events no force row level security", "set role " + pg.getUsername())) {
+                var e = assertThrows(java.sql.SQLException.class, () -> st.execute(sql), sql);
+                assertTrue(e.getMessage().contains("permission denied") || e.getMessage().contains("must be owner")
+                    || e.getMessage().contains("does not exist"), sql + ": " + e.getMessage());
+            }
+        }
+    }
+
+    /** TOTP sign-in, one-time use of codes, rotating refresh tokens with reuse detection, logout, and the body size cap. */
+    @Test
+    void mfaRefreshTokensAndRequestLimits() throws Exception {
+        String token = register("mfa@sec.test");
+        assertEquals(201, send("POST", "/api/v1/organisations", token, "{\"name\":\"Mfa Org\"}").statusCode());
+        assertEquals(401, send("POST", "/api/v1/auth/mfa/setup", null, null).statusCode(), "needs a signed-in person");
+
+        // Set up: a secret, confirmed with a code from it.
+        var setup = send("POST", "/api/v1/auth/mfa/setup", token, null);
+        assertEquals(200, setup.statusCode(), setup.body());
+        String secret = field(setup.body(), "secret");
+        assertTrue(field(setup.body(), "otpauthUri").startsWith("otpauth://totp/DBForensics"));
+        assertEquals(422, send("POST", "/api/v1/auth/mfa/enable", token, "{\"otp\":\"000000\"}").statusCode());
+        assertEquals(204, send("POST", "/api/v1/auth/mfa/enable", token, "{\"otp\":\"" + freshCode(secret) + "\"}").statusCode());
+        assertTrue(send("GET", "/api/v1/auth/mfa", token, null).body().contains("\"enabled\":true"));
+
+        // Sign-in now needs the code, and a code works only once.
+        assertEquals(401, send("POST", "/api/v1/auth/login", null, creds("mfa@sec.test", PASSWORD)).statusCode());
+        assertEquals(401, send("POST", "/api/v1/auth/login", null, loginWithCode("123456")).statusCode());
+        String code = freshCode(secret);
+        var ok = send("POST", "/api/v1/auth/login", null, loginWithCode(code));
+        assertEquals(200, ok.statusCode(), ok.body());
+        assertEquals(401, send("POST", "/api/v1/auth/login", null, loginWithCode(code)).statusCode(), "a code works once");
+        String refresh1 = field(ok.body(), "refreshToken");
+        assertTrue(refresh1.startsWith("dbfr_"));
+
+        // Refresh rotates the token. Presenting the old one again revokes the whole sign-in and raises an alert.
+        var r2 = send("POST", "/api/v1/auth/refresh", null, "{\"refreshToken\":\"" + refresh1 + "\"}");
+        assertEquals(200, r2.statusCode(), r2.body());
+        String refresh2 = field(r2.body(), "refreshToken");
+        assertEquals(200, send("GET", "/api/v1/organisations", field(r2.body(), "accessToken"), null).statusCode());
+        assertEquals(401, send("POST", "/api/v1/auth/refresh", null, "{\"refreshToken\":\"" + refresh1 + "\"}").statusCode());
+        assertEquals(401, send("POST", "/api/v1/auth/refresh", null, "{\"refreshToken\":\"" + refresh2 + "\"}").statusCode(),
+            "after reuse, the newer token of the same sign-in is revoked too");
+        assertEquals(1L, DbScope.asSystem(() -> db.sql("select count(*) from security_events where kind = 'SECURITY_ALERT' "
+            + "and detail_json like '%refresh token reused%'").query(Long.class).single()));
+
+        // Logout ends the sign-in.
+        var r3 = send("POST", "/api/v1/auth/login", null, loginWithCode(freshCode(secret)));
+        assertEquals(200, r3.statusCode(), r3.body());
+        String refresh3 = field(r3.body(), "refreshToken");
+        assertEquals(204, send("POST", "/api/v1/auth/logout", null, "{\"refreshToken\":\"" + refresh3 + "\"}").statusCode());
+        assertEquals(401, send("POST", "/api/v1/auth/refresh", null, "{\"refreshToken\":\"" + refresh3 + "\"}").statusCode());
+
+        // Turning MFA off needs the password and a current code.
+        String access = field(r3.body(), "accessToken");
+        assertEquals(422, send("POST", "/api/v1/auth/mfa/disable", access,
+            "{\"password\":\"wrong-password-123\",\"otp\":\"" + freshCode(secret) + "\"}").statusCode());
+        assertEquals(204, send("POST", "/api/v1/auth/mfa/disable", access,
+            "{\"password\":\"" + PASSWORD + "\",\"otp\":\"" + freshCode(secret) + "\"}").statusCode());
+        assertEquals(200, send("POST", "/api/v1/auth/login", null, creds("mfa@sec.test", PASSWORD)).statusCode());
+
+        // Bodies over 1 MiB are refused before they reach a controller.
+        var big = send("POST", "/api/v1/auth/login", null, "{\"email\":\"" + "a".repeat(1_100_000) + "\"}");
+        assertEquals(413, big.statusCode());
+    }
+
+    /** A code for the current step. Clearing the last accepted step stands in for waiting 30 s for a new one. */
+    String freshCode(String secret) {
+        db.sql("update users set mfa_last_step = null where email = 'mfa@sec.test'").update();
+        return Totp.code(secret, Totp.step(Instant.now().getEpochSecond()));
+    }
+
+    static String loginWithCode(String otp) {
+        return "{\"email\":\"mfa@sec.test\",\"password\":\"" + PASSWORD + "\",\"otp\":\"" + otp + "\"}";
     }
 
     @Test
@@ -266,11 +397,12 @@ class SecurityAcceptanceTest {
 
         // Credential key rotation: a row still under the old key is re-encrypted, and still decrypts to the same password.
         String orgId = db.sql("select org_id::text from users where id = :u").param("u", UUID.fromString(adminId)).query(String.class).single();
-        db.sql("update db_instances set password_enc = :p where id = :i")
-            .param("p", new CredentialCipher(OLD_KEY).encrypt("mon-pass-123")).param("i", UUID.fromString(instId)).update();
+        DbScope.asSystem(() -> db.sql("update db_instances set password_enc = :p where id = :i")
+            .param("p", new CredentialCipher(OLD_KEY).encrypt("mon-pass-123")).param("i", UUID.fromString(instId)).update());
         assertTrue(send("GET", "/api/v1/security/status", admin, null).body().contains("\"credentialsOnOlderKeys\":1"));
         assertEquals(1, rotation.reencrypt());
         String status = send("GET", "/api/v1/security/status", admin, null).body();
+        assertTrue(status.contains("\"restrictedLogin\":true") && status.contains("\"rowLevelSecurity\":true"), status);
         assertTrue(status.contains("\"credentialsOnOlderKeys\":0") && status.contains("\"policyEngine\":\"opa\"")
             && status.contains("\"previousJwtSecretAccepted\":true"), status);
         assertEquals(200, send("POST", "/api/v1/instances/" + instId + "/collect", admin, null).statusCode(), "rotated credentials still work");
@@ -286,15 +418,15 @@ class SecurityAcceptanceTest {
         assertFalse(events.contains("mon-pass-123") || events.contains(key1) || events.contains(PASSWORD), "no secrets in the log");
         assertTrue(send("GET", "/api/v1/security/events/verify", dave, null).body().contains("\"ok\":true"));
         // Events without an organisation (eve's lockout, refused keys) are on the deployment chain.
-        var deployment = SecurityLog.verify(db, SecurityLog.DEPLOYMENT);
+        var deployment = DbScope.asSystem(() -> SecurityLog.verify(db, SecurityLog.DEPLOYMENT));
         assertTrue(deployment.ok() && deployment.checked() > 0, deployment.toString());
-        assertEquals(1L, db.sql("select count(*) from security_events where kind = 'LOGIN_THROTTLED' and subject = 'eve@sec.test'")
-            .query(Long.class).single());
+        assertEquals(1L, DbScope.asSystem(() -> db.sql("select count(*) from security_events where kind = 'LOGIN_THROTTLED' and subject = 'eve@sec.test'")
+            .query(Long.class).single()));
 
         // Tampering: the trigger refuses edits; with it disabled, verification finds the edited event. Putting the
         // original value back makes the chain verify again.
-        String originalSubject = db.sql("select coalesce(subject, '') from security_events where chain = :c and seq = 2")
-            .param("c", orgId).query(String.class).single();
+        String originalSubject = DbScope.asSystem(() -> db.sql("select coalesce(subject, '') from security_events where chain = :c and seq = 2")
+            .param("c", orgId).query(String.class).single());
         try (var c = DriverManager.getConnection(pg.getJdbcUrl(), pg.getUsername(), pg.getPassword()); var st = c.createStatement()) {
             var ex = assertThrows(java.sql.SQLException.class, () -> st.execute("delete from security_events"));
             assertTrue(ex.getMessage().contains("append-only"), ex.getMessage());
@@ -318,12 +450,12 @@ class SecurityAcceptanceTest {
         // replicas) store one snapshot, not two.
         assertEquals(204, send("POST", "/api/v1/instances/" + instId + "/collectors/start", admin, null).statusCode());
         String countSql = "select count(*) from evidence where instance_id = :i";
-        long before = db.sql(countSql).param("i", UUID.fromString(instId)).query(Long.class).single();
+        long before = DbScope.asSystem(() -> db.sql(countSql).param("i", UUID.fromString(instId)).query(Long.class).single());
         Thread t = new Thread(collectorJob::tick);
         t.start();
         collectorJob.tick();
         t.join(30_000);
-        assertEquals(before + 1, db.sql(countSql).param("i", UUID.fromString(instId)).query(Long.class).single());
+        assertEquals(before + 1, DbScope.asSystem(() -> db.sql(countSql).param("i", UUID.fromString(instId)).query(Long.class).single()));
 
         // Metrics on the management port (never on the API port), including the security and collector counters.
         var metrics = http.send(HttpRequest.newBuilder(URI.create("http://localhost:" + managementPort + "/actuator/prometheus")).build(),
@@ -362,15 +494,15 @@ class SecurityAcceptanceTest {
         Map<String, String> original = new LinkedHashMap<>(), copy = new LinkedHashMap<>();
         for (String t : tables) {
             String q = "select count(*)::text || ':' || coalesce(md5(string_agg(t::text, '|' order by t::text)), '') from \"" + t + "\" t";
-            original.put(t, db.sql(q).query(String.class).single());
+            original.put(t, DbScope.asSystem(() -> db.sql(q).query(String.class).single()));
             copy.put(t, restored.sql(q).query(String.class).single());
         }
         assertEquals(original, copy, "every table must restore row for row");
         assertNotNull(original.get("evidence"));
         assertFalse(original.get("evidence").startsWith("0:"), "the backup should contain evidence");
 
-        assertEquals(SecurityLog.verify(db, org.toString()), SecurityLog.verify(restored, org.toString()));
-        assertEquals(SecurityLog.verify(db, SecurityLog.DEPLOYMENT), SecurityLog.verify(restored, SecurityLog.DEPLOYMENT));
+        assertEquals(DbScope.asSystem(() -> SecurityLog.verify(db, org.toString())), SecurityLog.verify(restored, org.toString()));
+        assertEquals(DbScope.asSystem(() -> SecurityLog.verify(db, SecurityLog.DEPLOYMENT)), SecurityLog.verify(restored, SecurityLog.DEPLOYMENT));
         var ev = new EvidenceService(restored).verify(org, instance);
         assertTrue(ev.ok() && ev.records() >= 3, ev.toString());
         assertThrows(Exception.class, () -> restored.sql("delete from evidence").update(), "append-only triggers survive a restore");

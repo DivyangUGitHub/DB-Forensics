@@ -54,11 +54,15 @@ The chart never generates or stores secrets itself. It needs one Secret with the
 kubectl create namespace dbforensics
 kubectl -n dbforensics create secret generic dbforensics-secrets \
   --from-literal=DB_PASSWORD="$(openssl rand -hex 24)" \
+  --from-literal=DB_APP_PASSWORD="$(openssl rand -hex 24)" \
   --from-literal=DBF_JWT_SECRET="$(openssl rand -base64 48)" \
   --from-literal=DBF_ENCRYPTION_KEY="$(openssl rand -base64 32)"
 ```
 
-- `DB_PASSWORD`: the metadata database password. With the bundled PostgreSQL it is also set as that server's password.
+- `DB_PASSWORD`: the schema owner's password, used only for migrations. With the bundled PostgreSQL it is also that
+  server's superuser password.
+- `DB_APP_PASSWORD`: the API's own database login (`database.appUser`, default `dbf_api`). That role owns nothing and cannot
+  bypass row-level security, so tenant isolation and the append-only tables hold even if a session resets its role.
 - `DBF_JWT_SECRET`: signs access tokens (at least 32 bytes).
 - `DBF_ENCRYPTION_KEY`: encrypts monitored databases' credentials (32 bytes, base64). **Losing it makes the stored
   credentials unreadable**: keep a copy outside the cluster, with the database backups.
@@ -91,8 +95,16 @@ networkPolicy:
 
 ### External database (recommended for production)
 
-Use a managed PostgreSQL 18 with backups and failover, and turn the bundled one off. Create the role and database first
-(`create role dbf login password '...'; create database dbforensics owner dbf;`), with the same password as `DB_PASSWORD`.
+Use a managed PostgreSQL 18 with backups and failover, and turn the bundled one off. Create the roles and database first,
+with the passwords you put in `DB_PASSWORD` and `DB_APP_PASSWORD`:
+
+```sql
+create role dbf login password '...';                       -- schema owner, migrations only
+create database dbforensics owner dbf;
+create role dbf_app nologin nobypassrls;                    -- table rights are granted to it by the V8 migration
+create role dbf_api login nobypassrls in role dbf_app password '...';
+grant dbf_app to dbf with admin option;                     -- lets the migration grant table rights to dbf_app
+```
 
 ```yaml
 postgresql: { enabled: false }

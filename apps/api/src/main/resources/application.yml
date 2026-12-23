@@ -17,6 +17,9 @@ management:
 server:
   error.include-message: never
   error.include-stacktrace: never
+  # The client IP comes from X-Forwarded-For only when the request arrives from an internal proxy address (Tomcat's
+  # RemoteIpValve defaults: loopback and private ranges), i.e. the web app or an ingress. Used for rate limits and logs.
+  forward-headers-strategy: native
 dbf:
   jwt-secret: ${DBF_JWT_SECRET}
   jwt-secret-previous: ${DBF_JWT_SECRET_PREVIOUS:}            # rotation overlap; remove once old tokens expired
@@ -36,5 +39,9 @@ dbf:
   policy:
     engine: ${DBF_POLICY_ENGINE:builtin}
     opa-url: ${DBF_OPA_URL:}
+  rate-limit:
+    auth-per-minute: ${DBF_RATE_LIMIT_AUTH_PER_MINUTE:30}
+    api-per-minute: ${DBF_RATE_LIMIT_API_PER_MINUTE:600}
   security:
     require-db-tls: ${DBF_REQUIRE_DB_TLS:false}
+    require-rls: ${DBF_REQUIRE_RLS:true}

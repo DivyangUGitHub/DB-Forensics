@@ -1,6 +1,26 @@
 {{- if .Values.postgresql.enabled }}
 {{- $name := printf "%s-postgresql" (include "dbf.fullname" .) -}}
 {{- $secret := include "dbf.secret" . -}}
+{{- if .Values.database.appUser }}
+{{- if not (regexMatch "^[a-z_][a-z0-9_]{0,62}$" .Values.database.appUser) }}
+{{- fail "database.appUser must be a lower-case PostgreSQL identifier" }}
+{{- end }}
+# Runs once, on an empty data directory: the API's login role, a member of dbf_app (granted table rights by migration V8).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-init
+  labels: {{- include "dbf.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgresql
+data:
+  01-app-role.sh: |
+    #!/bin/sh
+    psql -v ON_ERROR_STOP=1 -v pw="$APP_DB_PASSWORD" -U "$POSTGRES_USER" -d "$POSTGRES_DB" <<'SQL'
+    create role dbf_app nologin nosuperuser nocreatedb nocreaterole noreplication nobypassrls;
+    create role {{ .Values.database.appUser }} login nosuperuser nocreatedb nocreaterole noreplication nobypassrls in role dbf_app password :'pw';
+    SQL
+---
+{{- end }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -34,6 +54,10 @@ spec:
             - name: POSTGRES_PASSWORD
               valueFrom: { secretKeyRef: { name: {{ $secret }}, key: DB_PASSWORD } }
             - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+            {{- if .Values.database.appUser }}
+            - name: APP_DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: {{ $secret }}, key: DB_APP_PASSWORD } }
+            {{- end }}
           readinessProbe:
             exec: { command: ["pg_isready", "-U", {{ .Values.database.user | quote }}, "-d", "dbforensics"] }
             periodSeconds: 5
@@ -48,6 +72,9 @@ spec:
           volumeMounts:
             - { name: data, mountPath: /var/lib/postgresql/data }
             - { name: run, mountPath: /var/run/postgresql }
+            {{- if .Values.database.appUser }}
+            - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+            {{- end }}
             {{- if .Values.backup.enabled }}
             # Not used by PostgreSQL: mounted so the backup volume binds with this pod, on its node.
             - { name: backups, mountPath: /backups, readOnly: true }
@@ -55,6 +82,10 @@ spec:
       volumes:
         - name: run
           emptyDir: {}
+        {{- if .Values.database.appUser }}
+        - name: init
+          configMap: { name: {{ include "dbf.fullname" . }}-postgresql-init }
+        {{- end }}
   volumeClaimTemplates:
     - metadata: { name: data }
       spec:

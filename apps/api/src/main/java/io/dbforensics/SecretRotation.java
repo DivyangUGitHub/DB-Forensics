@@ -48,7 +48,9 @@ class SecretRotation {
     }
 
     /** Returns how many rows were re-encrypted. Each row is compared-and-set, so concurrent writers are not overwritten. */
-    int reencrypt() {
+    int reencrypt() { return DbScope.asSystem(this::reencryptAll); } // runs across every organisation
+
+    private int reencryptAll() {
         record Row(UUID id, UUID orgId, String passwordEnc) {}
         List<Row> rows = db.sql("select id, org_id, password_enc from db_instances").query(Row.class).list();
         int done = 0;

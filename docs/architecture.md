@@ -73,15 +73,19 @@ Each record states the decision, the reason, and what it costs. They are listed 
 | 8 | Default-deny policy per handler; OPA optional, same policy file | A missing annotation must fail closed, and the policy must be the same under both engines. | Each new endpoint must declare an action. CI checks that the chart's policy copy is identical. |
 | 9 | No Redis, Kafka or S3 | At the measured load (see [operations.md](operations.md#capacity)) PostgreSQL and in-process limits were enough. Each would add an operational dependency without a measured need. | No distributed rate limiting. Collection is a scheduled job with a database claim, not a queue with backpressure. |
 | 10 | Prometheus metrics on a separate management port | Metrics are not meant for tenants and must not be exposed through the web app. | Port 8081 must be kept off public networks. The chart's NetworkPolicy limits it. |
+| 11 | Tenant isolation also in PostgreSQL row-level security, with the organisation in a session setting | A single forgotten `org_id` filter or an injection through the API's login must not reach another tenant. Setting `role` and `dbf.org` on each borrowed connection keeps one pool for all tenants. | The API logs in as `dbf_api` (owns nothing) and migrations run as the owner, so deployments need two database logins. Background jobs must declare their scope (`DbScope.asOrg`/`asSystem`); an unscoped query sees no rows. |
+| 12 | TOTP and rotating refresh tokens in the API instead of an external identity provider | No extra service to run, and reuse detection gives a signal a stolen token was replayed. | No SSO or recovery codes. Access tokens stay short (15 minutes) because they cannot be revoked. |
+| 13 | Per-address rate limits in memory, per API instance | Stops password spraying and request floods without adding Redis (ADR 9). | With N replicas the effective limit is N times the setting. The client address depends on the proxy chain (security.md). |
 
 ## Threat model
 
 The stated security requirements, threats, controls and the test behind each claim are in [security.md](security.md). In short:
 
-- **Tenant breakout**: the organisation is resolved server-side and every query is scoped by `org_id`. Acceptance tests try
-  cross-tenant reads and writes on every resource type.
+- **Tenant breakout**: the organisation is resolved server-side and every query is scoped by `org_id`; underneath, forced
+  row-level security under a non-owner login refuses other tenants' rows. Acceptance tests try cross-tenant reads and writes on
+  every resource type and try to escape the database role.
 - **Hostile targets and SSRF**: target hosts are resolved and checked: link-local (cloud metadata), wildcard and multicast addresses are always refused, and loopback, private, unique-local and CGNAT ranges are refused unless private targets are allowed.
-  The connection is read-only, superuser roles are refused, and timeouts apply. DNS rebinding is an open gap.
+  The connection is read-only, superuser roles are refused, and timeouts apply. The address check runs again on the socket at connect time, so DNS rebinding cannot swap in a refused address.
 - **Evidence tampering**: the append-only trigger and hash chain detect edits, reordering and removals from the start. Someone
   with full database rights can still rewrite the whole chain, and deletions from the end are not detected.
 - **Prompt injection through database content**: the AI receives sanitised, size-capped data marked as untrusted. Its tools are
