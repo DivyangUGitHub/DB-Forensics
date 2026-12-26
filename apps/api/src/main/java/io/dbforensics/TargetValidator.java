@@ -63,3 +63,4 @@ public final class TargetValidator {
         throw new IllegalArgumentException("target address is not allowed");
     }
 }
+
