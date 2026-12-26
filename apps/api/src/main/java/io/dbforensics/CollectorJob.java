@@ -11,9 +11,6 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
-/** Collects every instance whose collector is switched on. A failing target is recorded and retried on the next tick. */
-// shortcut: one thread, instances collected one after another (each bounded by the 5s/10s connector timeouts);
-// add per-instance scheduling, backoff and a bounded queue when the fleet grows.
 @Component
 class CollectorJob {
     private static final Logger log = LoggerFactory.getLogger(CollectorJob.class);
