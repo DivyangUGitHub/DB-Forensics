@@ -51,8 +51,8 @@ class EvidenceController {
         if (n == 0) throw new ResponseStatusException(HttpStatus.NOT_FOUND);
     }
 
-    /** One snapshot, appended to the evidence chain right now. */
     @Policy.Requires("collector.control")
+
     @PostMapping("/instances/{id}/collect")
     CollectResult collect(@PathVariable UUID id, Authentication a) {
         UUID org = tenants.org(a);
@@ -66,8 +66,8 @@ class EvidenceController {
         }
     }
 
-    /** One evidence record with its full payload. The payload is returned exactly as stored and hashed. */
     @Policy.Requires("evidence.read")
+
     @GetMapping("/evidence/{id}")
     ResponseEntity<String> evidence(@PathVariable UUID id, Authentication a) {
         Row r = db.sql("select " + COLS + " from evidence where id = :i and org_id = :o")
