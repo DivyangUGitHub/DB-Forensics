@@ -26,7 +26,7 @@ class Config {
     @Bean
     SecurityFilterChain chain(HttpSecurity http) throws Exception {
         return http
-            .csrf(c -> c.disable()) // stateless bearer tokens, no cookies
+            .csrf(c -> c.disable()) 
             .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
             .authorizeHttpRequests(a -> a
                 .requestMatchers("/api/v1/auth/**", "/actuator/health/**").permitAll()
